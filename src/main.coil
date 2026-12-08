@@ -1354,7 +1354,7 @@
   (let [encoded (u/json reply)
         out (utf8 encoded)]
     (remote/answer! (.control (state)) connection
-                    (slice::new (p/cast (ptr u8) out) (p/cast i64 (strlen out))))
+                    (cast String (slice::new (p/cast (ptr u8) out) (p/cast i64 (strlen out)))))
     (release encoded)))
 
 ;;; The `lith pipe` and `lith invoke` requests waiting for an extension's reply, by token.

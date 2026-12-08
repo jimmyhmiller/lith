@@ -22,7 +22,7 @@
         id (ns c"test.platform") panes (store/array)]
     (assert (runtime/exists? (runtime/join root c"test-marker")))
     (assert (theme/load! (u/resource c"themes/native-light.json")))
-    (ext/context! root 0) (ext/pane-context! panes)
+    (ext/context! root 0 (nil)) (ext/pane-context! panes)
     (ext/setup! (store/dictionary)) (settle!)
     (let [idx (ext/index-of id) pane (store/dictionary)]
       (assert (>= idx 0))

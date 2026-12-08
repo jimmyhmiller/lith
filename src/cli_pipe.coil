@@ -55,7 +55,7 @@
 ;;; How much of BYTES to send now: whole lines, at most LIMIT bytes of them. A line longer
 ;;; than that is split between characters. The last text, when ALL of it is here, may end
 ;;; without a line break. 0 means wait for more.
-(defn cut [(bytes (slice u8)) (limit i64) (all bool)] (-> i64)
+(defn cut [(bytes String) (limit i64) (all bool)] (-> i64)
   (if (and all (<= (len bytes) limit))
       (len bytes)
       (let [(mut line-end) 0
@@ -138,13 +138,13 @@
         ;; before there is anything to lose.
         (while (and (load waiting) (load open) (<= (len (load buffer)) BATCH))
           (let [due (- (+ (load sent-at) INTERVAL) (CACurrentMediaTime))
-                ready (> (cut (slice (load buffer)) BATCH false) 0)]
+                ready (> (cut (cast String (slice (load buffer))) BATCH false) 0)]
             (cond (!= (load (interrupted-cell)) (: 0 i32)) (set! open false)
                   (and ready (<= due 0.0)) (set! waiting false)
                   :else
                     (set! open (fill! (mut buffer)
                                       (if ready (p/cast i32 (+ 1.0 (* 1000.0 due))) (: 200 i32)))))))
-        (let [n (if (= (load sequence) 0) 0 (cut (slice (load buffer)) BATCH (not (load open))))
+        (let [n (if (= (load sequence) 0) 0 (cut (cast String (slice (load buffer))) BATCH (not (load open))))
               end (and (not (load open)) (= n (len (load buffer))))
               text (msg (ptr i8) (msg (ptr i8) (class c"NSString") (sel c"alloc") [])
                         (sel c"initWithBytes:length:encoding:") [(ptr u8) u64 u64]
