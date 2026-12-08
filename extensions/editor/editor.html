@@ -1,0 +1,9 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'">
+<title>Code Editor</title><link rel="stylesheet" href="editor.css"></head>
+<body><header><button id="browse" aria-label="Toggle file browser">Files</button><span id="filename">Untitled</span><span id="dirty"></span><button id="new">New</button><button id="terminal">Terminal</button><button id="find">Find</button><button id="save">Save</button></header>
+<div id="layout"><aside><div class="directory"><button id="up" aria-label="Parent directory">↑</button><span id="directory">Workspace</span><button id="refresh" aria-label="Refresh files">↻</button></div><input id="filter" type="search" placeholder="Filter files" aria-label="Filter files"><div id="files" role="list" aria-label="Workspace files"></div></aside><main id="editor" aria-label="Code editor"></main></div>
+<footer><span id="status" role="status">Opening workspace…</span><span id="position">Ln 1, Col 1</span></footer>
+<section id="conflict" hidden><div><span>The file changed on disk. Your edits are still here.</span><button id="review">Review disk version</button><button id="keep-editing">Keep editing</button></div><pre id="disk-version" hidden></pre><div id="conflict-actions" hidden><button id="use-disk">Use disk version</button><button id="save-mine">Save my version</button></div></section>
+<div id="save-as" hidden><label>Workspace path <input id="new-path" placeholder="notes.md"></label><button id="create">Create file</button><button id="cancel-save">Cancel</button></div>
+<script src="web.js"></script><script src="editor.js"></script></body></html>

@@ -1,0 +1,1031 @@
+(module lith.board)
+(import "lith.native" :use *)
+(import "lith.util" :as u)
+(import "lith.storage" :as store)
+(import "lith.web" :as web)
+(import "lith.panel" :as panel)
+(import "lith.extensions" :as ext)
+(import "lith.theme" :as theme)
+(import "lith.terminal" :as terminal)
+(import "lith.sessions" :as sessions)
+(import "lith.ghostty" :as g)
+(import "lith.canvas-model" :as model)
+(import "lith.projects" :as projects)
+(import "coil.primitive" :as p)
+(import "coil.alloc" :as alloc)
+(import "coil.arraylist" :as al)
+(import "coil.math" :use [min max Float])
+
+(defstruct Pane
+  [(id (ptr i8))
+   (title (ptr i8))
+   (kind i64)
+   (project i64)
+   (host (ptr i8)) (header-color (ptr i8))
+   (heading (ptr i8)) (group-label (ptr i8))
+   (header (ptr i8)) (icon (ptr i8)) (menu (ptr i8)) (close (ptr i8))
+   (handle (ptr i8))
+   (group (ptr i8))
+   (bounds Rect)
+   (suppressed bool) (pinned bool) (pin-camera model/Camera) 
+   (terminal (ptr terminal/Terminal))
+   (web (ptr web/Web))
+   (initial-update (ptr i8))
+   (panel (ptr panel/Panel))
+   (target (ptr i8))
+   (render-w f64)
+   (render-h f64)])
+
+(defstruct Board
+  [(view (ptr i8))
+   (actions (ptr i8))
+   (panes (al/ArrayList (ptr Pane)))
+   (group-outlines (ptr i8))
+   (edge-left (ptr i8)) (edge-top (ptr i8))
+   (camera model/Camera)
+   (project i64)
+   (directory (ptr i8))
+   (focused (ptr Pane))
+   (width f64)
+   (height f64)
+   (layout-deferred bool) (layout-pending bool) (list-pending bool) (dirty bool) (stack-dirty bool) (menu-pending bool) (rename-pending bool)
+   (resize-corner i64) (hover-corner i64)
+   (drag i64)
+   (scroll model/Gesture) (pinch model/Gesture)
+   (start Point)
+   (start-bounds Rect)
+   (start-camera model/Camera)
+   (hand bool)
+   (focus-pane (ptr Pane))
+   (focus-bounds Rect)
+   (focus-mode bool)
+   (prior-camera model/Camera)
+   (undo (ptr i8))
+   (redo (ptr i8))])
+
+(defn state [] (-> (ptr Board))
+  (p/alloc-static Board))
+
+(defn count [] (-> i64)
+  (len (.panes (state))))
+
+(defn at [(i i64)] (-> (ptr Pane))
+  (get (.panes (state)) i))
+
+(defn content [(v (ptr Pane))] (-> (ptr i8))
+  (cond (= (.kind v) 0) (.view (.terminal v))
+        (= (.kind v) 3) (.view (.panel v))
+        :else (if (= (p/cast i64 (.web v)) 0) (nil) (.view (.web v)))))
+
+(defn pane-camera [(v (ptr Pane))] (-> model/Camera)
+  (if (and (.pinned v) (not (.focus-mode (state)))) (.pin-camera v) (.camera (state))))
+(defn pin! [] (-> void)
+  (let [v (.focused (state))]
+    (when (!= (p/cast i64 v) 0)
+      (end-focus!) (checkpoint!)
+      (if (.pinned v)
+        (let [screen (model/project (.pin-camera v) (.bounds v)) camera (.camera (state))
+              point (model/screen-to-world camera (Point :x (.x screen) :y (.y screen)))]
+          (set! (.bounds v) (rect (max 0.0 (.x point)) (max 0.0 (.y point)) (max (if (>= (.kind v) 3) 180.0 340.0) (min 4000.0 (/ (.w screen) (.zoom camera)))) (max (if (>= (.kind v) 3) 80.0 240.0) (min 4000.0 (/ (.h screen) (.zoom camera)))))) (do))
+        (set! (.pin-camera v) (.camera (state))))
+      (set! (.stack-dirty (state)) true)
+      (set! (.pinned v) (not (.pinned v)))
+      (set! (.render-w v) -1.0)
+      (when (.pinned v)
+        (set! (.focused (state)) (p/cast (ptr Pane) 0))
+        (msg i8 (msg (ptr i8) (.view (state)) (sel c"window") []) (sel c"makeFirstResponder:") [(ptr i8)] (.view (state))) (do))
+      (set! (.dirty (state)) true) (layout!))))
+
+(defn floating-tool? [(v (ptr Pane))] (-> bool)
+  (and (!= (p/cast i64 (.header-color v)) 0) (> (theme/metric c"floatingToolChrome") 0.0)))
+
+(defn header-span [(v (ptr Pane))] (-> f64)
+  (if (.pinned v) 0.0 (if (floating-tool? v) 18.0 (theme/metric c"paneHeaderHeight"))))
+
+(defn layout-heading! [(v (ptr Pane))] (-> void)
+  (let [r (.bounds v) badge (.group-label v)
+        shown (and (not (.pinned v)) (> (msg u64 (.group v) (sel c"length") []) 0))
+        width (if shown (min (* (.w r) 0.40) (+ 14.0 (.w (msg Size badge (sel c"fittingSize") [])))) 0.0)]
+    ;; Header controls sit centered in a header of any themed height.
+    (let [left (if (= (p/cast i64 (.header-color v)) 0) 36.0 14.0)
+          middle (- (.h r) (/ (header-span v) 2.0))]
+      (frame! (.heading v) (rect left (- middle 9.0) (- (.w r) left 76.0 width) 22.0))
+      (frame! badge (rect (- (.w r) 76.0 width) (- middle 10.0) width 20.0)))
+    (msg i64 badge (sel c"setHidden:") [i8] (p/cast i8 (if shown 0 1)))
+    (when shown
+      (theme/background! badge c"selection") (theme/foreground! badge c"text")
+      (msg i64 (layer badge) (sel c"setCornerRadius:") [f64] (theme/metric c"groupBadgeRadius")) (do))))
+
+(defn layout! [] (-> void)
+  (if (.layout-deferred (state)) (set! (.layout-pending (state)) true) (layout-now!)))
+
+(defn layout-now! [] (-> void)
+  (let [b (state)
+        scale
+          (msg f64
+               (msg (ptr i8) (.view b) (sel c"window") [])
+               (sel c"backingScaleFactor")
+               [])]
+    (transaction! 0.0)
+    (msg i64 (class c"CATransaction") (sel c"setDisableActions:") [i8] (: 1 i8))
+    (for [i 0 (count)]
+      (let [v (at i)
+            r (.bounds v)
+            header-height (header-span v)
+            projected (model/project (pane-camera v) r)
+            visible
+              (and (not (.suppressed v)) (= (.project v) (.project b))
+                   (or (not (.focus-mode b))
+                       (= (p/cast i64 v) (p/cast i64 (.focused b)))))
+            shown
+              (and visible (model/visible? projected (.width b) (.height b)))]
+        (when (or (!= (.drag b) 3) (= (p/cast i64 v) (p/cast i64 (.focused b))))
+        (msg i64 (.host v) (sel c"setHidden:") [i8] (p/cast i8 (if shown 0 1)))
+        (frame! (.host v)
+                (rect (.x projected)
+                      (- (.height b) (.y projected) (.h projected))
+                      (.w projected)
+                      (.h projected)))
+        (msg i64
+             (.host v)
+             (sel c"setBoundsSize:")
+             [Size]
+             (Size :w (.w r) :h (.h r)))
+        (frame! (.handle v) (rect (- (.w r) 20.0) 2.0 18.0 18.0))
+        (frame! (.header v) (rect 0.0 (- (.h r) header-height) (.w r) header-height))
+        (let [token (.header-color v)
+              colors (store/get (theme/current) c"colors")
+              base (theme/color-of
+                (if (and (!= (p/cast i64 token) 0) (theme/defines-color? (utf8 token)))
+                  (utf8 token) c"paneHeader"))
+              fill (if (= (p/cast i64 v) (p/cast i64 (.focused b)))
+                (if (theme/defines-color? c"paneHeaderActive")
+                  (theme/color-of c"paneHeaderActive")
+                  (msg (ptr i8) base (sel c"blendedColorWithFraction:ofColor:") [f64 (ptr i8)] 0.16 (theme/color-of c"text")))
+                base)]
+          (when (!= (p/cast i64 token) 0)
+            (msg i64 (layer (.host v)) (sel c"setBackgroundColor:") [(ptr i8)] (msg (ptr i8) base (sel c"CGColor") []))
+            (do))
+          (msg i64 (layer (.header v)) (sel c"setBackgroundColor:") [(ptr i8)]
+            (msg (ptr i8) fill (sel c"CGColor") [])))
+        (layout-heading! v)
+        (let [middle (- (.h r) (/ (header-span v) 2.0))]
+          (frame! (.icon v) (rect 12.0 (- middle 7.0) 15.0 15.0))
+          (frame! (.menu v) (rect (- (.w r) 67.0) (- middle 13.0) 28.0 26.0))
+          (frame! (.close v) (rect (- (.w r) 35.0) (- middle 13.0) 28.0 26.0)))
+        (msg i64 (.icon v) (sel c"setContentTintColor:") [(ptr i8)] (theme/color-of c"muted"))
+        (let [chrome [(.header v) (.heading v) (.icon v) (.menu v) (.close v) (.handle v)]]
+          (for [j 0 6] (msg i64 (get chrome j) (sel c"setHidden:") [i8] (p/cast i8 (if (.pinned v) 1 0)))))
+        (when (!= (p/cast i64 (.header-color v)) 0) (msg i64 (.icon v) (sel c"setHidden:") [i8] (: 1 i8)) (do))
+        (when (and (floating-tool? v) (not (.pinned v)))
+          (let [focused (= (p/cast i64 v) (p/cast i64 (.focused b)))]
+            (msg i64 (.heading v) (sel c"setHidden:") [i8] (: 1 i8))
+            (msg i64 (.handle v) (sel c"setHidden:") [i8] (: 1 i8))
+            (msg i64 (.menu v) (sel c"setHidden:") [i8] (: 1 i8))
+            (msg i64 (.close v) (sel c"setHidden:") [i8] (p/cast i8 (if focused 0 1)))
+            (frame! (.close v) (rect (- (.w r) 28.0) (- (.h r) 18.0) 24.0 18.0))))
+        (msg i64 (layer (.host v)) (sel c"setBorderWidth:") [f64] (if (.pinned v) 0.0 (theme/metric c"paneBorderWidth")))
+        (msg i64 (layer (.host v)) (sel c"setCornerRadius:") [f64] (if (.pinned v) 0.0 (theme/metric c"paneCornerRadius")))
+        (when (and shown
+                   (or (= (.kind v) 1) (= (.kind v) 2) (= (.kind v) 4))
+                   (= (p/cast i64 (.web v)) 0))
+          (set! (.web v)
+                (web/create! (.host v)
+                             (rect 0.0 0.0 (.w r) (- (.h r) header-height))
+                             (if (= (.kind v) 4)
+                                 (ext/html-url (u/parse (.target v)))
+                                 (.target v))
+                             (or (= (.kind v) 2) (= (.kind v) 4))
+                             (if (= (.kind v) 4) (store/get (u/parse (.target v)) c"id") (nil))
+                             (.initial-update v)))
+          (release (.initial-update v))
+          (set! (.initial-update v) (nil))
+          (set! (.render-w v) -1.0))
+        (when (!= (p/cast i64 (.web v)) 0)
+          (set! (.chromeless (.web v)) (or (.pinned v) (= (.kind v) 4)))
+          (when (and (= (.kind v) 4) (!= (.render-w v) (.w r)))
+            (let [token (.header-color v) colors (store/get (theme/current) c"colors")]
+              (when (and (!= (p/cast i64 token) 0) (theme/defines-color? (utf8 token)))
+                (msg i64 (.view (.web v)) (sel c"setUnderPageBackgroundColor:") [(ptr i8)] (theme/color-of (utf8 token))) (do)))))
+        (when (or (!= (.render-w v) (.w r)) (!= (.render-h v) (.h r)))
+          (if (= (.kind v) 0)
+              (terminal/resize! (.terminal v)
+                                (rect 0.0 0.0 (.w r) (- (.h r) header-height))
+                                scale)
+              (if (= (.kind v) 3)
+                  (panel/resize! (.panel v)
+                                 (rect 0.0 0.0 (.w r) (- (.h r) header-height)))
+                  (when (!= (p/cast i64 (.web v)) 0)
+                    (web/resize! (.web v) (rect 0.0 0.0 (.w r) (- (.h r) header-height))))))
+          (set! (.render-w v) (.w r))
+          (set! (.render-h v) (.h r)))
+        (when (= (.kind v) 0)
+          (when (!= (p/cast i64 (.surface (.terminal v))) 0)
+            (g/ghostty_surface_set_occlusion (.surface (.terminal v)) shown)))
+        (msg i64
+             (layer (.host v))
+             (sel c"setBorderColor:")
+             [(ptr i8)]
+             (msg (ptr i8)
+                  (theme/color-of c"border")
+                  (sel c"CGColor")
+                  []))))
+    )
+    (when (.stack-dirty b)
+      (set! (.stack-dirty b) false)
+    ;; Keep native hit testing and visual stacking in the same order.
+    (for [i 0 (count)]
+      (let [v (at (- (count) 1 i))]
+        (when (.pinned v)
+          (msg i64 (.view b) (sel c"addSubview:positioned:relativeTo:") [(ptr i8) i64 (ptr i8)] (.host v) -1 (nil)) (do))))
+    (let [f (.focused b)]
+      (when (and (!= (p/cast i64 f) 0) (not (.pinned f)))
+        (msg i64 (.view b) (sel c"addSubview:positioned:relativeTo:") [(ptr i8) i64 (ptr i8)] (.host f) 1 (nil)) (do)))
+      (do))
+    (layout-groups!)
+    (shade-edges!)
+    (commit!)))
+
+(defn focus! [(v (ptr Pane))] (-> void)
+  (set! (.stack-dirty (state)) true)
+  (set! (.focused (state)) v)
+  (msg i64
+       (.view (state))
+       (sel c"addSubview:positioned:relativeTo:")
+       [(ptr i8) i64 (ptr i8)]
+       (.host v)
+       1
+       (nil))
+  (msg i8
+       (msg (ptr i8) (.view (state)) (sel c"window") [])
+       (sel c"makeFirstResponder:")
+       [(ptr i8)]
+       (content v))
+  (layout!))
+
+(defn layout-snapshot [] (-> (ptr i8))
+  (let [arr (store/array)]
+    (for [i 0 (count)]
+      (let [v (at i)
+            d (store/dictionary)
+            r
+              (if (and (.focus-mode (state))
+                       (= (p/cast i64 v) (p/cast i64 (.focus-pane (state)))))
+                  (.focus-bounds (state))
+                  (.bounds v))]
+        (store/put! d c"group" (.group v))
+        (store/put! d c"suppressed" (store/flag (.suppressed v)))
+        (store/put! d c"pinned" (store/flag (.pinned v)))
+        (store/put! d c"pinX" (store/number (.x (.pin-camera v))))
+        (store/put! d c"pinY" (store/number (.y (.pin-camera v))))
+        (store/put! d c"pinZoom" (store/number (.zoom (.pin-camera v))))
+        (store/put! d c"id" (.id v))
+        (store/put! d c"x" (store/number (.x r)))
+        (store/put! d c"y" (store/number (.y r)))
+        (store/put! d c"w" (store/number (.w r)))
+        (store/put! d c"h" (store/number (.h r)))
+        (store/add! arr d)))
+    arr))
+
+(defn checkpoint! [] (-> void)
+  (let [b (state)]
+    (store/add! (.undo b) (layout-snapshot))
+    (when (> (store/count (.undo b)) 64)
+      (msg i64 (.undo b) (sel c"removeObjectAtIndex:") [u64] 0)
+      0)
+    (msg i64 (.redo b) (sel c"removeAllObjects") [])
+    (do)))
+
+(defn restore-layout! [(arr (ptr i8))] (-> void)
+  (for [i 0 (store/count arr)]
+    (let [d (store/at arr i)]
+      (for [j 0 (count)]
+        (let [v (at j)]
+          (when (u/equal? (.id v) (store/get d c"id"))
+            (set-group! v (u/text (store/get d c"group")))
+            (restore-pin! v d)
+            (set! (.bounds v)
+                  (rect (store/value d c"x")
+                        (store/value d c"y")
+                        (store/value d c"w")
+                        (store/value d c"h"))))))))
+  (set! (.dirty (state)) true)
+  (layout!))
+
+(defn history! [(from (ptr i8)) (to (ptr i8))] (-> void)
+  (end-focus!)
+  (when (> (store/count from) 0)
+    (let [arr (u/retain (store/at from (- (store/count from) 1)))]
+      (store/add! to (layout-snapshot))
+      (msg i64 from (sel c"removeLastObject") [])
+      (restore-layout! arr)
+      (release arr))))
+
+(defn undo! [] (-> void)
+  (history! (.undo (state)) (.redo (state))))
+
+(defn redo! [] (-> void)
+  (history! (.redo (state)) (.undo (state))))
+
+(defn reveal! [(v (ptr Pane))] (-> void)
+  (end-focus!)
+  (set! (.camera (state)) (model/jump-to-pane (.bounds v)))
+  (set! (.focus-mode (state)) false)
+  (focus! v))
+
+(defn fit! [] (-> void)
+  (end-focus!)
+  (let [b (state)
+        (mut xmax) 800.0
+        (mut ymax) 500.0]
+    (set! (.focus-mode b) false)
+    (for [i 0 (count)]
+      (let [v (at i)
+            r (.bounds v)]
+        (when (and (not (.suppressed v)) (not (.pinned v)) (= (.project v) (.project b)))
+          (set! xmax (max (load xmax) (+ (.x r) (.w r) 24.0)))
+          (set! ymax (max (load ymax) (+ (.y r) (.h r) 24.0))))))
+    (set! (.camera b)
+          (model/Camera
+            :x 0.0
+            :y 0.0
+            :zoom
+              (min 1.0
+                   (min (/ (.width b) (load xmax)) (/ (.height b) (load ymax))))))
+    (layout!)))
+
+(defn arrange! [] (-> void)
+  (end-focus!)
+  (checkpoint!)
+  (let [(mut n) 0
+        b (state)]
+    (for [i 0 (count)]
+      (let [v (at i)]
+        (when (and (not (.suppressed v)) (not (.pinned v)) (= (.project v) (.project b)))
+          (set! (.bounds v)
+                (rect (+ 24.0 (* (p/cast f64 (% (load n) 2)) 704.0))
+                      (+ 24.0 (* (p/cast f64 (/ (load n) 2)) 524.0))
+                      680.0
+                      500.0))
+          (set! n (+ (load n) 1)))))
+    (set! (.dirty b) true)
+    (fit!)))
+
+(defn create! [(kind i64)
+               (title (ptr i8))
+               (target (ptr i8))
+               (id (ptr i8))
+               (r Rect)] (-> (ptr Pane))
+  (create-in! kind title target id r (.project (state))))
+
+(defn create-in! [(kind i64) (title (ptr i8)) (target (ptr i8))
+                 (id (ptr i8)) (r Rect) (project i64)] (-> (ptr Pane))
+  (create-running! kind title target id r project (p/cast (ptr (ptr i8)) 0)))
+
+;;; Like create-in!, but a terminal runs COMMAND, a null-terminated argument list, and not a
+;;; shell. Only its first session does: after a restart of the Mac it starts a shell.
+(defn create-running! [(kind i64) (title (ptr i8)) (target (ptr i8))
+                       (id (ptr i8)) (r Rect) (project i64) (command (ptr (ptr i8)))] (-> (ptr Pane))
+  ;; Callers check for a project first; a workspace with none has no canvas to add to.
+  (when (< project 0) (panic "board/create-in!: pane created with no project"))
+  (let [b (state)
+        v (alloc/box! (alloc/malloc-allocator) Pane (zeroed Pane))
+        host (view (.view b) r)]
+    (set! (.group v) (u/retain (ns c"")))
+    (set! (.id v) (u/retain id))
+    (set! (.title v) (u/retain title))
+    (set! (.target v) (u/retain target))
+    (when (or (= kind 3) (= kind 4))
+      (let [token (store/get (u/parse target) c"headerColor")]
+        (when (store/kind? token c"NSString") (set! (.header-color v) (u/retain token)))))
+    (set! (.kind v) kind)
+    (set! (.project v) project)
+    (set! (.host v) host)
+    (set! (.bounds v) r)
+    (msg i64 host (sel c"setAutoresizesSubviews:") [i8] (: 0 i8))
+    (theme/background! host c"surface")
+    (msg i64 (layer host) (sel c"setCornerRadius:") [f64] (theme/metric c"paneCornerRadius"))
+    (msg i64 (layer host) (sel c"setMasksToBounds:") [i8] (: 1 i8))
+    (msg i64 (layer host) (sel c"setBorderWidth:") [f64] (theme/metric c"paneBorderWidth"))
+    (set! (.header v) (view host (rect 0.0 0.0 (.w r) (header-span v))))
+    (set! (.icon v) (new c"NSImageView"))
+    (msg i64 (.icon v) (sel c"setImage:") [(ptr i8)]
+      (msg (ptr i8) (class c"NSImage") (sel c"imageWithSystemSymbolName:accessibilityDescription:") [(ptr i8) (ptr i8)]
+        (ns (if (= kind 0) c"terminal" (if (= kind 3) c"doc.text" c"globe"))) title))
+    (msg i64 host (sel c"addSubview:") [(ptr i8)] (.icon v))
+    (release (.icon v))
+    (set! (.menu v) (u/button host c"" r (.actions b) c"action:" 29))
+    (msg i64 (.menu v) (sel c"setBordered:") [i8] (: 0 i8))
+    (msg i64 (.menu v) (sel c"setToolTip:") [(ptr i8)] (ns c"Pane options"))
+    (msg i64 (.menu v) (sel c"setImage:") [(ptr i8)]
+      (msg (ptr i8) (class c"NSImage") (sel c"imageWithSystemSymbolName:accessibilityDescription:") [(ptr i8) (ptr i8)] (ns c"ellipsis") (ns c"Pane options")))
+    (set! (.close v) (u/button host c"" r (.actions b) c"action:" 10))
+    (msg i64 (.close v) (sel c"setBordered:") [i8] (: 0 i8))
+    (msg i64 (.close v) (sel c"setToolTip:") [(ptr i8)] (ns (if (= kind 0) c"Close pane and stop terminal" c"Close pane")))
+    (msg i64 (.close v) (sel c"setAccessibilityLabel:") [(ptr i8)] (u/append (ns c"Close ") title))
+    (msg i64 (.close v) (sel c"setImage:") [(ptr i8)]
+      (msg (ptr i8) (class c"NSImage") (sel c"imageWithSystemSymbolName:accessibilityDescription:") [(ptr i8) (ptr i8)] (ns c"xmark") (ns c"Close pane")))
+    (set! (.heading v) (label host (utf8 title) r 12.0 false))
+    (theme/foreground! (.heading v) c"text")
+    (set! (.group-label v) (label host c"" r 11.0 false))
+    (msg i64 (.group-label v) (sel c"setAlignment:") [i64] 1)
+    (msg i64 (.group-label v) (sel c"setLineBreakMode:") [u64] 4)
+    (msg i64 (layer (.group-label v)) (sel c"setCornerRadius:") [f64] (theme/metric c"groupBadgeRadius"))
+    (msg i64 (layer (.group-label v)) (sel c"setMasksToBounds:") [i8] (: 1 i8))
+    (set! (.handle v) (label host c"" (rect 0.0 0.0 18.0 18.0) 12.0 true))
+    (theme/foreground! (.handle v) c"muted")
+    (if (= kind 0)
+        (set! (.terminal v)
+              (terminal/create! host
+                                (rect 0.0 0.0 (.w r) (- (.h r) (header-span v)))
+                                (utf8 target)
+                                id
+                                -1
+                                command))
+        (if (= kind 3)
+            (let [value (u/parse target)]
+              (when (and (= (p/cast i64 (store/get value c"extension")) 0)
+                         (= (store/value value c"worker") 0.0))
+                (store/put! value c"extension" (ns c"lith.essentials"))
+                0)
+              (set! (.panel v)
+                    (panel/create! host
+                                   (rect 0.0 0.0 (.w r) (- (.h r) (header-span v)))
+                                   value
+                                   (ext/index-of (store/get value c"extension")))))
+            (do)))
+    (push! [(ptr Pane)] (mut (.panes b)) v)
+    (set! (.dirty b) true)
+    (layout!)
+    v))
+
+(defn add! [(kind i64) (title (ptr i8)) (target (ptr i8))] (-> (ptr Pane))
+  (add-running! kind title target (p/cast (ptr (ptr i8)) 0)))
+
+(defn add-running! [(kind i64) (title (ptr i8)) (target (ptr i8)) (command (ptr (ptr i8)))] (-> (ptr Pane))
+  (end-focus!)
+  (let [b (state)
+        r (model/placement-in-view (.camera b) (.width b) (.height b))
+        (mut x) (.x r)
+        (mut y) (.y r)
+        (mut moved) true
+        (mut steps) 0]
+    ;; Repeated creation in one spot would stack panes exactly; step each one down
+    ;; and right instead, so the earlier pane stays visible behind it.
+    (while (and (load moved) (< (load steps) 32))
+      (set! moved false)
+      (for [i 0 (count)]
+        (let [v (at i)]
+          (when (and (= (.project v) (.project b)) (not (.suppressed v)) (not (.pinned v))
+                     (< (- (.x (.bounds v)) (load x)) 1.0) (> (- (.x (.bounds v)) (load x)) -1.0)
+                     (< (- (.y (.bounds v)) (load y)) 1.0) (> (- (.y (.bounds v)) (load y)) -1.0))
+            (set! moved true))))
+      (when (load moved)
+        (set! x (+ (load x) 32.0)) (set! y (+ (load y) 32.0)) (set! steps (+ (load steps) 1))))
+    (let [v (create-running! kind title target (sessions/identifier)
+                             (rect (load x) (load y) (.w r) (.h r)) (.project b) command)]
+      (set! (.focus-mode b) false)
+      (focus! v)
+      v)))
+
+;;; Add a pane to PROJECT beside what is already there, as near as it can be to the middle
+;;; of CAMERA's view. The canvas stays put and the keyboard stays where it is.
+(defn add-beside! [(kind i64) (title (ptr i8)) (target (ptr i8)) (project i64) (camera model/Camera)] (-> (ptr Pane))
+  (let [b (state)
+        (mut taken) (al/ArrayList::new [Rect] (alloc/malloc-allocator))]
+    (for [i 0 (count)]
+      (let [v (at i)]
+        (when (and (= (.project v) project) (not (.suppressed v)) (not (.pinned v)))
+          (push! [Rect] (mut taken) (.bounds v)))))
+    (let [place (model/free-place (model/placement-in-view camera (.width b) (.height b))
+                                  (slice (load taken)) 24.0)]
+      (al/ArrayList::free! (mut taken))
+      (create-in! kind title target (sessions/identifier) place project))))
+
+;;; Whether V shows a page that can be loaded again.
+(defn refreshable? [(v (ptr Pane))] (-> bool)
+  (and (!= (p/cast i64 v) 0) (or (= (.kind v) 1) (= (.kind v) 2) (= (.kind v) 4))))
+
+;;; Load V's page again. An extension's page whose address changed, because the extension
+;;; was installed, moved or removed, is made anew at the next layout.
+(defn refresh! [(v (ptr Pane))] (-> void)
+  (when (and (refreshable? v) (!= (p/cast i64 (.web v)) 0))
+    (let [w (.web v)
+          address (if (= (.kind v) 4) (ext/html-url (u/parse (.target v))) (.trusted-url w))
+          same (if (= (p/cast i64 address) 0)
+                   (= (p/cast i64 (.trusted-url w)) 0)
+                   (u/equal? address (.trusted-url w)))]
+      (cond (not same)
+              (do
+                (web/destroy! w)
+                (set! (.web v) (p/cast (ptr web/Web) 0))
+                (layout!))
+            (not (.missing w)) (web/refresh! w)
+            :else (do)))))
+
+;;; Show the pages of extensions that have been installed since their panes were made.
+(defn revive-missing! [] (-> void)
+  (for [i 0 (count)]
+    (let [v (at i)]
+      (when (and (= (.kind v) 4) (!= (p/cast i64 (.web v)) 0) (.missing (.web v)))
+        (refresh! v)))))
+
+(defn destroy-pane! [(v (ptr Pane)) (stop bool)] (-> void)
+  (if (= (.kind v) 0)
+      (do
+        (when stop (sessions/kill! (.id v) -1) 0)
+        (terminal/free! (.terminal v)))
+      (if (= (.kind v) 3)
+          (panel/destroy! (.panel v))
+          (when (!= (p/cast i64 (.web v)) 0) (web/destroy! (.web v)))))
+  (msg i64 (.host v) (sel c"removeFromSuperview") [])
+  (release (.group v))
+  (release (.header-color v))
+  (release (.id v))
+  (release (.title v))
+  (release (.target v))
+  (release (.initial-update v))
+  (alloc/destroy [Pane] (alloc/malloc-allocator) v))
+
+(defn close! [] (-> void)
+  (end-focus!)
+  (let [b (state)
+        v (.focused b)]
+    (when (!= (p/cast i64 v) 0)
+      (let [(mut index) -1]
+        (for [i 0 (count)]
+          (when (= (p/cast i64 (at i)) (p/cast i64 v)) (set! index i)))
+        (when (>= (load index) 0)
+          (for [i (load index) (- (count) 1)]
+            (set! (mut (.panes b)) i (at (+ i 1))))
+          (pop! [(ptr Pane)] (mut (.panes b)))
+          (set! (.focused b) (p/cast (ptr Pane) 0))
+          (set! (.dirty b) true)
+          (destroy-pane! v true) (layout!))))))
+
+
+;;; Close every pane of the project at INDEX, stopping its terminal sessions, and
+;;; shift later projects' panes down one index.
+(defn remove-project! [(index i64)] (-> void)
+  (end-focus!)
+  (let [b (state)
+        (mut kept) 0]
+    (for [i 0 (count)]
+      (let [v (at i)
+            moved (projects/removed-index (.project v) index)]
+        (if (< moved 0)
+            (destroy-pane! v true)
+            (do (set! (.project v) moved)
+                (set! (mut (.panes b)) (load kept) v)
+                (set! kept (+ (load kept) 1))))))
+    (while (> (count) (load kept)) (pop! [(ptr Pane)] (mut (.panes b))))
+    (set! (.focused b) (p/cast (ptr Pane) 0))
+    (set! (.project b) (projects/removed-index (.project b) index))
+    (set! (.dirty b) true)
+    (layout!)))
+
+;;; Renumber panes after the project at FROM moved to position TO.
+(defn move-project! [(from i64) (to i64)] (-> void)
+  (let [b (state)]
+    (for [i 0 (count)]
+      (set! (.project (at i)) (projects/moved-index (.project (at i)) from to)))
+    (set! (.project b) (projects/moved-index (.project b) from to))
+    (set! (.dirty b) true)))
+
+;;; Distinct group names in the active project, in pane order.
+(defn group-names [] (-> (ptr i8))
+  (let [names (store/array)]
+    (for [i 0 (count)]
+      (let [v (at i)]
+        (when (and (not (.suppressed v)) (= (.project v) (.project (state)))
+                   (> (msg u64 (.group v) (sel c"length") []) 0)
+                   (= (msg i8 names (sel c"containsObject:") [(ptr i8)] (.group v)) (: 0 i8)))
+          (store/add! names (.group v)) (do))))
+    names))
+
+(defn point [(event (ptr i8))] (-> Point)
+  (let [b (state)
+        pt
+          (msg Point
+               (.view b)
+               (sel c"convertPoint:fromView:")
+               [Point (ptr i8)]
+               (msg Point event (sel c"locationInWindow") [])
+               (nil))]
+    (Point :x (.x pt) :y (- (.height b) (.y pt)))))
+
+(defn hit [(pt Point)] (-> (ptr Pane))
+  (let [b (state) (mut found) (p/cast (ptr Pane) 0)]
+    ;; Pinned views are behind all ordinary panes.
+    (for [pass 0 2]
+      (for [i 0 (count)]
+        (let [v (at i)]
+          (when (and (not (.suppressed v)) (= (.pinned v) (= pass 0)) (= (.project v) (.project b))
+            (model/contains? (model/project (pane-camera v) (.bounds v)) pt)) (set! found v)))))
+    (let [f (.focused b)]
+      (when (and (!= (p/cast i64 f) 0) (not (.suppressed f)) (not (.pinned f)) (= (.project f) (.project b))
+        (model/contains? (model/project (pane-camera f) (.bounds f)) pt)) (set! found f)))
+    (load found)))
+
+;;; With no current project the canvas is empty and handles nothing, so the
+;;; empty-state controls receive their own clicks.
+(defn handle! [(event (ptr i8))] (-> bool)
+  (if (< (.project (state)) 0) false (handle-on-canvas! event)))
+(defn handle-on-canvas! [(event (ptr i8))] (-> bool)
+  (let [b (state)
+        kind (msg i64 event (sel c"type") [])
+        pt (point event)
+        inside (model/contains? (rect 0.0 0.0 (.width b) (.height b)) pt)
+        resize-pane (if (= kind 1) (resize-target pt) (p/cast (ptr Pane) 0))
+        v (if (!= (p/cast i64 resize-pane) 0) resize-pane (hit pt))
+        exists (!= (p/cast i64 v) 0)
+        command (!= (& (msg u64 event (sel c"modifierFlags") []) 1048576) 0)]
+    (cond (and inside exists
+          (or (= kind 3) (and (= kind 1) (!= (& (msg u64 event (sel c"modifierFlags") []) 262144) 0)))
+          (or (.pinned v) (< (- (.y (model/screen-to-world (pane-camera v) pt)) (.y (.bounds v))) (header-span v))))
+            (do (focus! v) (set! (.menu-pending b) true) true)
+          (and (= kind 10)
+               (= (msg u16 event (sel c"keyCode") []) (: 53 u16))
+               (.focus-mode b))
+            (do (end-focus!) (layout!) true)
+          (and inside (= kind 1))
+            (let [world (model/screen-to-world (if exists (pane-camera v) (.camera b)) pt)
+                  header (and exists (not (.pinned v)) (< (- (.y world) (.y (.bounds v))) (header-span v)) (< (- (.x world) (.x (.bounds v))) (- (.w (.bounds v)) (if (floating-tool? v) 28.0 72.0))))
+                  corner (resize-edges-at pt)]
+              (when exists (focus! v))
+              (cond (> corner 0) (do (set! (.resize-corner b) corner) (set! (.drag b) 3))
+                    (and header (>= (msg i64 event (sel c"clickCount") []) 2))
+                      (do (set! (.rename-pending b) true) (set! (.drag b) 0))
+                    (or (.hand b) (not exists)) (set! (.drag b) 1)
+                    header (set! (.drag b) 2)
+                    :else (set! (.drag b) 0))
+              (set! (.start b) pt)
+              (set! (.start-camera b) (if (and exists (!= (.drag b) 1)) (pane-camera v) (.camera b)))
+              (when exists (set! (.start-bounds b) (.bounds v)))
+              (when (> (.drag b) 0) (checkpoint!))
+              (or (.rename-pending b) (> (.drag b) 0)))
+          (and (= kind 6) (> (.drag b) 0))
+            (let [dx (- (.x pt) (.x (.start b)))
+                  dy (- (.y pt) (.y (.start b)))
+                  f (.focused b)
+                  z (.zoom (.start-camera b))
+                  r (.start-bounds b)]
+              (cond (= (.drag b) 1)
+                      (set! (.camera b) (model/pan-by (.start-camera b) dx dy))
+                    (= (.drag b) 2)
+                      (move-drag! f
+                                  (/ dx z)
+                                  (/ dy z)
+                                  (= (& (msg u64
+                                             event
+                                             (sel c"modifierFlags")
+                                             [])
+                                        524288)
+                                     0))
+                    :else
+                      (let [edges (.resize-corner b)
+                            across (model/resized-span (.x r) (.w r) (/ dx z) (model/edge? edges model/EDGE-LEFT) (model/edge? edges model/EDGE-RIGHT) (if (>= (.kind f) 3) 180.0 340.0))
+                            down (model/resized-span (.y r) (.h r) (/ dy z) (model/edge? edges model/EDGE-TOP) (model/edge? edges model/EDGE-BOTTOM) (if (>= (.kind f) 3) 80.0 240.0))]
+                        (set! (.bounds f) (rect (.start across) (.start down) (.len across) (.len down)))))
+              (set! (.dirty b) true)
+              (layout!)
+              true)
+          (and (= kind 2) (> (.drag b) 0)) (do (set! (.drag b) 0) true)
+          (= kind 22)
+            (scroll! pt command
+              (msg u64 event (sel c"phase") [])
+              (msg u64 event (sel c"momentumPhase") [])
+              (msg f64 event (sel c"timestamp") [])
+              (msg f64 event (sel c"scrollingDeltaX") [])
+              (msg f64 event (sel c"scrollingDeltaY") []))
+          (= kind 30)
+            (let [phase (msg u64 event (sel c"phase") [])
+                  gesture (model/gesture-step (.pinch b)
+                    (and inside (or (.hand b) (not exists))) phase 0
+                    (msg f64 event (sel c"timestamp") []))
+                  owned (= (.owner gesture) 1)]
+              (set! (.pinch b) gesture)
+              (when (!= (& phase 24) 0) (set! (.owner (.pinch b)) 0))
+              (when owned
+                (set! (.camera b) (model/zoom-at (.camera b) pt
+                  (+ 1.0 (msg f64 event (sel c"magnification") []))))
+                (set! (.dirty b) true)
+                (layout!))
+              owned)
+          :else false)))
+
+(defn setup! [(parent (ptr i8)) (r Rect)] (-> void)
+  (let [b (state)]
+    (set! (.view b) (view parent r))
+    (set! (.width b) (.w r))
+    (set! (.height b) (.h r))
+    (set! (.panes b) (al/ArrayList::new [(ptr Pane)] (alloc/malloc-allocator)))
+    (set! (.camera b) (model/camera))
+    (set! (.undo b) (new c"NSMutableArray"))
+    (set! (.redo b) (new c"NSMutableArray"))
+    (set! (.group-outlines b) (new c"NSMutableDictionary"))
+    (set! (.edge-left b) (edge-layer!))
+    (set! (.edge-top b) (edge-layer!))
+    (theme/background! (.view b) c"canvas")
+    (msg i64 (layer (.view b)) (sel c"setMasksToBounds:") [i8] (: 1 i8))
+    (do)))
+
+(defn save [] (-> (ptr i8))
+  (let [arr (store/array)]
+    (for [i 0 (count)]
+      (let [v (at i)
+            d (store/dictionary)
+            r
+              (if (and (.focus-mode (state))
+                       (= (p/cast i64 v) (p/cast i64 (.focus-pane (state)))))
+                  (.focus-bounds (state))
+                  (.bounds v))]
+        (store/put! d c"group" (.group v))
+        (store/put! d c"suppressed" (store/flag (.suppressed v)))
+        (store/put! d c"pinned" (store/flag (.pinned v)))
+        (store/put! d c"pinX" (store/number (.x (.pin-camera v))))
+        (store/put! d c"pinY" (store/number (.y (.pin-camera v))))
+        (store/put! d c"pinZoom" (store/number (.zoom (.pin-camera v))))
+        (store/put! d c"id" (.id v))
+        (store/put! d c"title" (.title v))
+        (store/put! d c"kind" (store/number (p/cast f64 (.kind v))))
+        (store/put! d c"project" (store/number (p/cast f64 (.project v))))
+        (store/put! d
+                    c"target"
+                    (cond (= (.kind v) 1)
+                            (if (and (!= (p/cast i64 (.web v)) 0)
+                                     (> (.finished (.web v)) 0))
+                                (web/url (.web v))
+                                (.target v))
+                          (= (.kind v) 3)
+                            (msg (ptr i8)
+                                 (u/json (.model (.panel v)))
+                                 (sel c"autorelease")
+                                 [])
+                          :else (.target v)))
+        (store/put! d c"x" (store/number (.x r)))
+        (store/put! d c"y" (store/number (.y r)))
+        (store/put! d c"w" (store/number (.w r)))
+        (store/put! d c"h" (store/number (.h r)))
+        (store/add! arr d)))
+    arr))
+
+(defn free! [] (-> void)
+  (for [i 0 (count)] (destroy-pane! (at i) false))
+  (free! (mut (.panes (state))))
+  (release (.group-outlines (state)))
+  (release (.undo (state)))
+  (do))
+
+(defn set-group! [(v (ptr Pane)) (name (ptr i8))] (-> void)
+  (let [kept (u/retain name)] (release (.group v)) (set! (.group v) kept))
+  (msg i64 (.group-label v) (sel c"setStringValue:") [(ptr i8)] (u/append (ns c"Group · ") (.group v)))
+  (msg i64 (.group-label v) (sel c"setToolTip:") [(ptr i8)]
+       (u/append (.group v) (ns c" — Drag to move this group. Option-drag to move this pane alone.")))
+  (layout-heading! v)
+  (msg i64
+       (.heading v)
+       (sel c"setStringValue:")
+       [(ptr i8)]
+       (.title v))
+  (do))
+
+(defn fit-group! [(name (ptr i8))] (-> void)
+  (end-focus!)
+  (let [(mut left) 10000000.0
+        (mut top) 10000000.0
+        (mut right) 0.0
+        (mut bottom) 0.0
+        (mut found) false
+        b (state)]
+    (for [i 0 (count)]
+      (let [v (at i)
+            r (.bounds v)]
+        (when (and (= (.project v) (.project b)) (u/equal? name (.group v)))
+          (set! left (min (load left) (.x r)))
+          (set! top (min (load top) (.y r)))
+          (set! right (max (load right) (+ (.x r) (.w r))))
+          (set! bottom (max (load bottom) (+ (.y r) (.h r))))
+          (set! found true))))
+    (when (load found)
+      (set! (.focus-mode b) false)
+      (set! (.camera b)
+            (model/Camera
+              :x (- (load left) 24.0)
+              :y (- (load top) 24.0)
+              :zoom
+                (min 1.0
+                     (min (/ (.width b) (+ 48.0 (- (load right) (load left))))
+                          (/ (.height b) (+ 48.0 (- (load bottom) (load top))))))))
+      (layout!))))
+
+(defn end-focus! [] (-> void)
+  (let [b (state)]
+    (when (.focus-mode b)
+      (set! (.bounds (.focus-pane b)) (.focus-bounds b))
+      (set! (.camera b) (.prior-camera b))
+      (set! (.focus-mode b) false))))
+
+(defn toggle-focus! [] (-> void)
+  (let [b (state)
+        v (.focused b)]
+    (if (.focus-mode b)
+        (end-focus!)
+        (when (!= (p/cast i64 v) 0)
+          (set! (.focus-bounds b) (.bounds v))
+          (set! (.focus-pane b) v)
+          (set! (.prior-camera b) (.camera b))
+          (set! (.bounds v)
+                (rect (.x (.bounds v))
+                      (.y (.bounds v))
+                      (max 340.0 (- (.width b) 48.0))
+                      (max 240.0 (- (.height b) 48.0))))
+          (set! (.camera b) (model/jump-to-pane (.bounds v)))
+          (set! (.focus-mode b) true)))
+    (layout!)))
+
+(defn snap [(value f64)] (-> f64)
+  (* 8.0 (p/cast f64 (p/cast i64 (/ (+ value 4.0) 8.0)))))
+
+(defn move-drag! [(pane (ptr Pane)) (dx f64) (dy f64) (snapping bool)] (-> void)
+  (let [b (state)
+        r (.start-bounds b)
+        x (max 0.0 (+ (.x r) dx))
+        y (max 0.0 (+ (.y r) dy))
+        (mut delta-x) (- (if snapping (snap x) x) (.x r))
+        (mut delta-y) (- (if snapping (snap y) y) (.y r))
+        group (and (not (.pinned pane)) snapping (> (msg u64 (.group pane) (sel c"length") []) 0))
+        snapshot (store/at (.undo b) (- (store/count (.undo b)) 1))]
+    (for [i 0 (store/count snapshot)]
+      (let [d (store/at snapshot i)]
+        (when (and group (u/equal? (store/get d c"group") (.group pane)))
+          (set! delta-x (max (load delta-x) (- 0.0 (store/value d c"x"))))
+          (set! delta-y (max (load delta-y) (- 0.0 (store/value d c"y")))))))
+    (for [i 0 (count)]
+      (let [v (at i)]
+        (when (and (not (.suppressed v)) (= (.project v) (.project b))
+                   (or (= (p/cast i64 v) (p/cast i64 pane))
+                       (and group (not (.pinned v)) (u/equal? (.group v) (.group pane)))))
+          (for [j 0 (store/count snapshot)]
+            (let [d (store/at snapshot j)]
+              (when (u/equal? (.id v) (store/get d c"id"))
+                (set! (.bounds v)
+                      (rect (+ (store/value d c"x") (load delta-x))
+                            (+ (store/value d c"y") (load delta-y))
+                            (.w (.bounds v))
+                            (.h (.bounds v))))))))))))
+
+(defn restore-pin! [(v (ptr Pane)) (d (ptr i8))] (-> void)
+  (set! (.render-w v) -1.0)
+  (set! (.stack-dirty (state)) true)
+  (set! (.suppressed v) (store/flag? d c"suppressed"))
+  (set! (.pinned v) (store/flag? d c"pinned"))
+  (set! (.pin-camera v) (model/Camera :x (store/value d c"pinX") :y (store/value d c"pinY") :zoom (max 0.1 (min 4.0 (store/value d c"pinZoom"))))) (do))
+
+;;; Shared by the native event adapter and integration probe: hit-testing chooses
+;;; ownership only at gesture start, never as live panes move under the pointer.
+(defn scroll! [(pt Point) (command bool) (phase u64) (momentum u64)
+              (time f64) (dx f64) (dy f64)] (-> bool)
+  (let [b (state)
+        inside (model/contains? (rect 0.0 0.0 (.width b) (.height b)) pt)
+        gesture (model/gesture-step (.scroll b)
+          (and inside (or command (.hand b) (= (p/cast i64 (hit pt)) 0)))
+          phase momentum time)
+        owned (= (.owner gesture) 1)]
+    (set! (.scroll b) gesture)
+    (when (model/gesture-finished? phase momentum) (set! (.owner (.scroll b)) 0))
+    (when owned
+      (set! (.camera b) (model/pan-by (.camera b) dx dy))
+      (set! (.dirty b) true)
+      (layout!))
+    owned))
+
+;;; Jim's origin cue: background gradients strengthen with camera distance.
+;;; Layers remain below live pane views and cannot capture any pointer input.
+(defn edge-layer! [] (-> (ptr i8))
+  (let [l (msg (ptr i8) (class c"CAGradientLayer") (sel c"layer") [])]
+    (msg i64 l (sel c"setZPosition:") [f64] -1.0)
+    (msg i64 (layer (.view (state))) (sel c"addSublayer:") [(ptr i8)] l)
+    l))
+(defn shade-edge! [(l (ptr i8)) (r Rect) (start Point) (end Point) (depth f64)] (-> void)
+  (let [colors (store/array)
+        shadow (theme/color-of c"canvasShadow")]
+    (store/add! colors (msg (ptr i8) shadow (sel c"CGColor") []))
+    (store/add! colors (msg (ptr i8)
+      (msg (ptr i8) shadow (sel c"colorWithAlphaComponent:") [f64] 0.0) (sel c"CGColor") []))
+    (msg i64 l (sel c"setColors:") [(ptr i8)] colors)
+    (msg i64 l (sel c"setFrame:") [Rect] r)
+    (msg i64 l (sel c"setStartPoint:") [Point] start)
+    (msg i64 l (sel c"setEndPoint:") [Point] end)
+    (msg i64 l (sel c"setOpacity:") [f32] (p/cast f32 (* depth 0.055))) (do)))
+(defn shade-edges! [] (-> void)
+  (let [b (state) depths (model/edges (.camera b) (.width b) (.height b) 600.0)
+        thick 32.0]
+    (shade-edge! (.edge-left b) (rect 0.0 0.0 thick (.height b))
+      (Point :x 0.0 :y 0.5) (Point :x 1.0 :y 0.5) (if (.focus-mode b) 0.0 (.left depths)))
+    (shade-edge! (.edge-top b) (rect 0.0 (- (.height b) thick) (.width b) thick)
+      (Point :x 0.5 :y 1.0) (Point :x 0.5 :y 0.0) (if (.focus-mode b) 0.0 (.top depths)))))
+
+;;; Keep one noninteractive backing layer per group. Accumulate in screen
+;;; coordinates so the outline has the same stroke width at every zoom level.
+(defn layout-groups! [] (-> void)
+  (let [b (state) layers (.group-outlines b) seen (new c"NSMutableSet")
+        outline-color (theme/color-of c"groupOutline") fill-color (theme/color-of c"groupFill")]
+    (when (not (.focus-mode b))
+      (for [i 0 (count)]
+        (let [pane (at i) name (.group pane)]
+          (when (and (= (.project pane) (.project b)) (not (.pinned pane))
+                     (> (msg u64 name (sel c"length") []) 0))
+            (let [r (model/project (.camera b) (.bounds pane))
+                  bounds (rect (- (.x r) 9.0) (- (.height b) (.y r) (.h r) 9.0)
+                               (+ (.w r) 18.0) (+ (.h r) 18.0))
+                  existing (msg (ptr i8) layers (sel c"objectForKey:") [(ptr i8)] name)
+                  outline (if (!= (p/cast i64 existing) 0) existing
+                    (let [l (msg (ptr i8) (class c"CALayer") (sel c"layer") [])]
+                      (msg i64 l (sel c"setZPosition:") [f64] -0.5)
+                      (msg i64 (layer (.view b)) (sel c"addSublayer:") [(ptr i8)] l)
+                      (msg i64 layers (sel c"setObject:forKey:") [(ptr i8) (ptr i8)] l name) l))]
+              (if (= (msg i8 seen (sel c"containsObject:") [(ptr i8)] name) (: 0 i8))
+                (do (msg i64 outline (sel c"setFrame:") [Rect] bounds)
+                    (msg i64 outline (sel c"setCornerRadius:") [f64] (theme/metric c"groupOutlineRadius"))
+                    (msg i64 outline (sel c"setBorderWidth:") [f64] (theme/metric c"groupOutlineWidth"))
+                    (msg i64 outline (sel c"setBorderColor:") [(ptr i8)] (msg (ptr i8) outline-color (sel c"CGColor") []))
+                    (msg i64 outline (sel c"setBackgroundColor:") [(ptr i8)] (msg (ptr i8) fill-color (sel c"CGColor") []))
+                    (msg i64 seen (sel c"addObject:") [(ptr i8)] name))
+                (let [prior (msg Rect outline (sel c"frame") [])
+                      x (min (.x prior) (.x bounds)) y (min (.y prior) (.y bounds))]
+                  (msg i64 outline (sel c"setFrame:") [Rect]
+                    (rect x y (- (max (+ (.x prior) (.w prior)) (+ (.x bounds) (.w bounds))) x)
+                              (- (max (+ (.y prior) (.h prior)) (+ (.y bounds) (.h bounds))) y))))) (do))))))
+    (let [keys (msg (ptr i8) layers (sel c"allKeys") [])]
+      (for [i 0 (store/count keys)]
+        (let [name (store/at keys i)]
+          (when (= (msg i8 seen (sel c"containsObject:") [(ptr i8)] name) (: 0 i8))
+            (msg i64 (msg (ptr i8) layers (sel c"objectForKey:") [(ptr i8)] name) (sel c"removeFromSuperlayer") [])
+            (msg i64 layers (sel c"removeObjectForKey:") [(ptr i8)] name) (do)))))
+    (release seen)))
+
+(defn resize-over-header-control? [(pane (ptr Pane)) (x f64) (y f64)] (-> bool)
+  (let [z (.zoom (pane-camera pane))
+        point (Point :x (/ x z) :y (- (.h (.bounds pane)) (/ y z)))
+        close (.close pane) menu (.menu pane)]
+    (or (and (= (msg i8 close (sel c"isHidden") []) (: 0 i8))
+             (model/contains? (msg Rect close (sel c"frame") []) point))
+        (and (= (msg i8 menu (sel c"isHidden") []) (: 0 i8))
+             (model/contains? (msg Rect menu (sel c"frame") []) point)))))
+
+(defn pane-resize-edges [(pane (ptr Pane)) (pt Point)] (-> i64)
+  (let [r (model/project (pane-camera pane) (.bounds pane))
+        x (- (.x pt) (.x r)) y (- (.y pt) (.y r))
+        band (min 24.0 (/ (min (.w r) (.h r)) 3.0))]
+    (if (or (< x -6.0) (< y -6.0) (> x (+ (.w r) 6.0)) (> y (+ (.h r) 6.0))) 0
+      (let [side (cond (< x band) model/EDGE-LEFT (> x (- (.w r) band)) model/EDGE-RIGHT :else 0)
+            vertical (cond (< y band) model/EDGE-TOP (> y (- (.h r) band)) model/EDGE-BOTTOM :else 0)]
+        (cond (resize-over-header-control? pane x y) 0
+              (and (!= side 0) (!= vertical 0)) (+ side vertical)
+              (< x 8.0) model/EDGE-LEFT
+              (> x (- (.w r) 8.0)) model/EDGE-RIGHT
+              (< y 8.0) model/EDGE-TOP
+              (> y (- (.h r) 8.0)) model/EDGE-BOTTOM
+              :else 0)))))
+
+
+(defn resize-target [(pt Point)] (-> (ptr Pane))
+  (let [b (state) pane (hit pt) (mut found) (p/cast (ptr Pane) 0)]
+    (when (and (not (.hand b)) (not (.focus-mode b)))
+      (if (!= (p/cast i64 pane) 0)
+        (when (and (not (.pinned pane)) (> (pane-resize-edges pane pt) 0)) (set! found pane))
+        (for [i 0 (count)]
+          (let [candidate (at i)]
+            (when (and (= (.project candidate) (.project b)) (not (.pinned candidate))
+                       (not (.suppressed candidate)) (> (pane-resize-edges candidate pt) 0))
+              (set! found candidate))))))
+    (load found)))
+
+(defn resize-edges-at [(pt Point)] (-> i64)
+  (let [pane (resize-target pt)]
+    (if (= (p/cast i64 pane) 0) 0 (pane-resize-edges pane pt))))
+
+(defn hover! [(event (ptr i8)) (window (ptr i8))] (-> void)
+  (let [kind (msg i64 event (sel c"type") []) b (state)]
+    (when (or (= kind 5) (= kind 6) (= kind 2) (= kind 17))
+      (let [pt (point event) edges (cond (= (.drag b) 3) (.resize-corner b)
+                (and (= (.drag b) 0) (= (p/cast i64 window) (p/cast i64 (msg (ptr i8) event (sel c"window") [])))
+                     (model/contains? (rect 0.0 0.0 (.width b) (.height b)) pt)) (resize-edges-at pt)
+                :else 0)
+            cls (class c"NSCursor") selector (sel c"frameResizeCursorFromPosition:inDirections:")]
+        (cond (> edges 0)
+          (let [cursor (if (!= (msg i8 cls (sel c"respondsToSelector:") [(ptr i8)] selector) (: 0 i8))
+                         (msg (ptr i8) cls selector [u64 u64] (model/cursor-position edges) 3)
+                         (let [image (msg (ptr i8) (class c"NSImage") (sel c"imageWithSystemSymbolName:accessibilityDescription:") [(ptr i8) (ptr i8)]
+                                      (ns (cond (or (= edges model/EDGE-LEFT) (= edges model/EDGE-RIGHT)) c"arrow.left.and.right"
+                                                (or (= edges model/EDGE-TOP) (= edges model/EDGE-BOTTOM)) c"arrow.up.and.down"
+                                                (or (= edges 5) (= edges 10)) c"arrow.up.left.and.arrow.down.right"
+                                                :else c"arrow.up.right.and.arrow.down.left")) (nil))
+                               size (msg Size image (sel c"size") [])]
+                           (msg (ptr i8) (msg (ptr i8) (msg (ptr i8) cls (sel c"alloc") []) (sel c"initWithImage:hotSpot:") [(ptr i8) Point] image
+                                 (Point :x (/ (.w size) 2.0) :y (/ (.h size) 2.0))) (sel c"autorelease") [])))]
+            (msg i64 cursor (sel c"set") []) (do))
+          (> (.hover-corner b) 0) (do (msg i64 (msg (ptr i8) cls (sel c"arrowCursor") []) (sel c"set") []) (do))
+          :else (do))
+        (set! (.hover-corner b) edges)))))

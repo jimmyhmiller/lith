@@ -1,0 +1,2005 @@
+(module lith.main)
+(import "lith.keybindings" :as bindings)
+(import "lith.native" :use *)
+(import "lith.util" :as u)
+(import "lith.board" :as board)
+(import "lith.web" :as web)
+(import "lith.theme" :as theme)
+(import "lith.chrome" :as chrome)
+(import "lith.palette" :as palette)
+(import "lith.panel" :as panel)
+(import "lith.extensions" :as ext)
+(import "lith.ghostty" :as g)
+(import "lith.terminal" :as terminal)
+(import "lith.sessions" :as sessions)
+(import "lith.storage" :as store)
+(import "lith.runtime" :as runtime)
+(import "lith.paths" :as paths)
+(import "lith.probe" :as probe)
+(import "lith.instance" :as instance)
+(import "lith.layout" :as layout)
+(import "lith.remote" :as remote)
+(import "coil.slice" :use *)
+(import "lith.canvas-model" :as model)
+(import "lith.projects" :as projects)
+(import "lith.speech" :as speech)
+(import "lith.agents" :as agents)
+(import "lith.conversation" :as conversation)
+(import "lith.console" :as console)
+(import "coil.primitive" :as p)
+(import "coil.math" :use [min max])
+
+(defstruct App
+  [(app (ptr i8))
+   (window (ptr i8))
+   (root (ptr i8))
+   (sidebar (ptr i8))
+   (target (ptr i8))
+   (status (ptr i8))
+   (list (ptr i8))
+   (projects (ptr i8))
+   (spaces (ptr i8))
+   (space i64)
+   (show-hidden bool)
+   (welcome-pending bool)
+   (running bool)
+   (width f64)
+   (height f64)
+   (last-save f64) (interactive-until f64)
+   (pane-scroll (ptr i8))
+   (palette-input (ptr i8))
+   (palette-menu (ptr i8))
+   (palette-entries (ptr i8))
+   (palette-tags (ptr i8))
+   (control (ptr remote/Server))
+   (last-count i64)
+   (settings-themes (ptr i8))
+   (settings-agents (ptr i8))
+   (agent-picker (ptr i8))
+   ;; Open the palette for what is said, once the microphone is on.
+   (palette-for-speech bool)
+   ;; What was asked before Lith had finished looking for agents.
+   (asks (ptr i8))
+   (themes-stamp f64)
+   (theme-path (ptr i8))
+   (theme-stamp f64)
+   (theme-sources (ptr i8))
+   (theme-check f64)
+   (editor (ptr i8)) (editor-input (ptr i8)) (editor-label (ptr i8)) (editor-action i64) (editor-pane (ptr i8)) (editor-project (ptr i8))
+   (rename-starting bool) (rename-field (ptr i8)) (rename-original (ptr i8)) (rename-id (ptr i8)) (rename-space (ptr i8))])
+
+(defn state [] (-> (ptr App))
+  (p/alloc-static App))
+
+;;; A workspace may own no projects; then no project is current and the canvas is empty.
+(defn has-project? [] (-> bool) (>= (.project (board/state)) 0))
+
+;;; True when a project is current. Otherwise says why panes cannot be added.
+(defn need-project! [] (-> bool)
+  (or (has-project?)
+      (do (notice! c"Create a project first (⌘O).") false)))
+
+(defn current-directory [] (-> (ptr i8))
+  (when (not (has-project?)) (panic "current-directory: no current project"))
+  (store/get (store/at (.projects (state)) (.project (board/state)))
+             c"directory"))
+
+(defn fixture-url [] (-> (ptr i8))
+  (msg (ptr i8)
+       (msg (ptr i8)
+            (class c"NSURL")
+            (sel c"fileURLWithPath:")
+            [(ptr i8)]
+            (u/resource c"fixtures/web.html"))
+       (sel c"absoluteString")
+       []))
+
+(defn list! [] (-> void)
+  (if (.layout-deferred (board/state)) (set! (.list-pending (board/state)) true)
+    (let [s (state)]
+      (chrome/rebuild! (.projects s) (.spaces s) (.space s) (.project (board/state)) (.show-hidden s))
+      (set! (.last-count s) (board/count)) (do))))
+
+(defn current-space [] (-> (ptr i8))
+  (store/at (.spaces (state)) (.space (state))))
+
+(defn project-id [(index i64)] (-> (ptr i8))
+  (store/get (store/at (.projects (state)) index) c"id"))
+
+(defn remember-camera! [] (-> void)
+  (when (has-project?) (remember-camera-of-current!)))
+(defn remember-camera-of-current! [] (-> void)
+  (let [project (store/at (.projects (state)) (.project (board/state)))
+        camera
+          (if (.focus-mode (board/state))
+              (.prior-camera (board/state))
+              (.camera (board/state)))]
+    (store/put! project c"cameraX" (store/number (.x camera)))
+    (store/put! project c"cameraY" (store/number (.y camera)))
+    (store/put! project c"cameraZoom" (store/number (.zoom camera)))
+    (do)))
+
+;;; Show the canvas of the project at INDEX, or the empty canvas for -1. Its panes
+;;; keep running when hidden.
+(defn choose-project! [(index i64)] (-> void)
+  (board/end-focus!)
+  (set! (.project (board/state)) index)
+  (set! (.focused (board/state)) (p/cast (ptr board/Pane) 0))
+  (if (>= index 0)
+    (do (store/put! (current-space) c"active" (project-id index)) (do))
+    (do (msg i64 (current-space) (sel c"removeObjectForKey:") [(ptr i8)] (ns c"active")) (do)))
+  (let [project (if (>= index 0) (store/at (.projects (state)) index) (nil))]
+    (set! (.camera (board/state))
+          (if (and (>= index 0) (store/numeric? project c"cameraZoom"))
+              (model/Camera
+                :x (store/value project c"cameraX")
+                :y (store/value project c"cameraY")
+                :zoom (max 0.1 (min 4.0 (store/value project c"cameraZoom"))))
+              (model/camera))))
+  (set! (.focus-mode (board/state)) false)
+  (board/layout!)
+  (list!))
+
+;;; Show the project at INDEX, entering the workspace that owns it if need be.
+(defn switch-project! [(index i64)] (-> void)
+  (let [s (state)]
+    (when (and (>= index 0) (< index (store/count (.projects s))))
+      (let [owner (projects/owner-index (.spaces s) (store/at (.projects s) index))]
+        (cond (and (>= owner 0) (!= owner (.space s)))
+                (do (remember-camera!) (set! (.space s) owner) (choose-project! index))
+              (!= index (.project (board/state)))
+                (do (remember-camera!) (choose-project! index))
+              :else (do))))))
+
+(defn new-project! [] (-> void)
+  (let [picker (msg (ptr i8) (class c"NSOpenPanel") (sel c"openPanel") [])]
+    (msg i64 picker (sel c"setTitle:") [(ptr i8)] (ns c"New Project"))
+    (msg i64 picker (sel c"setPrompt:") [(ptr i8)] (ns c"Create Project"))
+    (msg i64 picker (sel c"setMessage:") [(ptr i8)] (ns c"Choose the folder for this project."))
+    (msg i64 picker (sel c"setCanChooseFiles:") [i8] (: 0 i8))
+    (msg i64 picker (sel c"setCanChooseDirectories:") [i8] (: 1 i8))
+    (msg i64 picker (sel c"setAllowsMultipleSelection:") [i8] (: 0 i8))
+    (msg i64 picker (sel c"setCanCreateDirectories:") [i8] (: 1 i8))
+    (when (= (msg i64 picker (sel c"runModal") []) 1)
+      (if (>= (store/count (.projects (state))) 128)
+        (notice! c"Lith holds at most 128 projects.")
+        ;; A new project belongs to the workspace it was made in.
+        (let [dir (msg (ptr i8) (msg (ptr i8) picker (sel c"URL") []) (sel c"path") [])
+              d (projects/project (msg (ptr i8) dir (sel c"lastPathComponent") []) dir (current-space))
+              s (state)]
+          (remember-camera!) (store/add! (.projects s) d)
+          (choose-project! (- (store/count (.projects s)) 1))
+          (board/add! 0 (ns c"Terminal") dir) (shortcut-guide! false) (list!))))))
+
+;;; Enter the workspace at INDEX, remembering the project left active in this one.
+;;; A workspace with no project to show enters on the empty canvas.
+(defn choose-space! [(index i64)] (-> void)
+  (let [s (state)]
+    (when (and (>= index 0) (< index (store/count (.spaces s))) (!= index (.space s)))
+      (remember-camera!)
+      (set! (.space s) index)
+      (choose-project! (projects/entry-project (.projects s) (current-space))))))
+
+(defn cycle-space! [(step i64)] (-> void)
+  (let [n (store/count (.spaces (state)))]
+    (choose-space! (% (+ (.space (state)) step n) n))))
+
+(defn new-space! [] (-> void)
+  (let [s (state)]
+    (if (>= (store/count (.spaces s)) 64)
+      (notice! c"Lith holds at most 64 workspaces.")
+      (do
+        ;; A new workspace starts with no projects of its own.
+        (store/add! (.spaces s) (projects/workspace (projects/default-workspace-name (.spaces s))))
+        (choose-space! (- (store/count (.spaces s)) 1))
+        (rename-space!)))))
+
+(defn confirm-space-removal? [(name (ptr i8)) (owned i64) (panes i64)] (-> bool)
+  (let [alert (new c"NSAlert")]
+    (msg i64 alert (sel c"setMessageText:") [(ptr i8)]
+         (u/append (u/append (ns c"Delete the workspace “") name) (ns c"”?")))
+    (msg i64 alert (sel c"setInformativeText:") [(ptr i8)]
+         (u/append (u/append (if (= owned 1) (ns c"Its project is removed")
+                                 (indexed-string c"Its " owned c" projects are removed"))
+                             (cond (= panes 0) (ns c". ")
+                                   (= panes 1) (ns c", 1 pane closes, and a terminal in it stops. ")
+                                   :else (indexed-string c", " panes c" panes close, and terminals in them stop. ")))
+                   (ns c"Folders on disk are not touched.")))
+    (msg i64 alert (sel c"setAlertStyle:") [u64] 2)
+    (msg (ptr i8) alert (sel c"addButtonWithTitle:") [(ptr i8)] (ns c"Delete Workspace"))
+    (msg (ptr i8) alert (sel c"addButtonWithTitle:") [(ptr i8)] (ns c"Cancel"))
+    (let [answer (msg i64 alert (sel c"runModal") [])]
+      (release alert)
+      (= answer 1000))))
+
+;;; Delete the current workspace and, after confirmation, the projects it owns.
+(defn delete-space! [] (-> void)
+  (let [s (state) doomed (.space s) space (u/retain (current-space))
+        owned (projects/owned-count (.projects s) space)
+        (mut panes) 0]
+    (for [i 0 (board/count)]
+      (when (projects/owns? space (store/at (.projects s) (.project (board/at i))))
+        (set! panes (+ (load panes) 1))))
+    (cond (<= (store/count (.spaces s)) 1) (notice! c"The last workspace cannot be deleted.")
+          (and (> owned 0) (not (confirm-space-removal? (store/get space c"name") owned (load panes)))) (do)
+          :else
+            (do
+              (choose-space! (if (> doomed 0) (- doomed 1) 1))
+              ;; Highest index first: removing a project shifts only the ones after it.
+              (let [n (store/count (.projects s))]
+                (for [k 0 n]
+                  (let [i (- n 1 k)]
+                    (when (projects/owns? space (store/at (.projects s) i))
+                      (let [id (u/retain (project-id i))]
+                        (board/remove-project! i)
+                        (msg i64 (.projects s) (sel c"removeObjectAtIndex:") [u64] (p/cast u64 i))
+                        (projects/forget! (.spaces s) id)
+                        (release id))))))
+              (msg i64 (.spaces s) (sel c"removeObjectAtIndex:") [u64] (p/cast u64 doomed))
+              (when (> (.space s) doomed) (set! (.space s) (- (.space s) 1)))
+              (set! (.dirty (board/state)) true)
+              (list!)))
+    (release space)))
+
+;;; Hide or show the project at INDEX in the current workspace. Hiding the active
+;;; project moves to the nearest project still shown, or to the empty canvas.
+(defn toggle-hidden! [(index i64)] (-> void)
+  (when (and (>= index 0) (< index (store/count (.projects (state))))
+             (projects/owns? (current-space) (store/at (.projects (state)) index)))
+    (let [space (current-space) id (project-id index) hide (not (projects/hidden? space id))]
+      (projects/set-hidden! space id hide)
+      (when (and hide (= index (.project (board/state))) (not (.show-hidden (state))))
+        (let [next (projects/neighbor (.projects (state)) space index)]
+          (remember-camera!) (choose-project! next)))
+      (set! (.dirty (board/state)) true)
+      (list!))))
+
+(defn confirm-removal? [(name (ptr i8)) (count i64)] (-> bool)
+  (let [alert (new c"NSAlert")]
+    (msg i64 alert (sel c"setMessageText:") [(ptr i8)]
+         (u/append (u/append (ns c"Remove “") name) (ns c"” from Lith?")))
+    (msg i64 alert (sel c"setInformativeText:") [(ptr i8)]
+         (u/append (cond (= count 0) (ns c"It has no open panes. ")
+                         (= count 1) (ns c"Its pane closes, and a terminal in it stops. ")
+                         :else (indexed-string c"Its " count c" panes close, and terminals in them stop. "))
+                   (ns c"The folder on disk is not touched.")))
+    (msg i64 alert (sel c"setAlertStyle:") [u64] 2)
+    (msg (ptr i8) alert (sel c"addButtonWithTitle:") [(ptr i8)] (ns c"Remove Project"))
+    (msg (ptr i8) alert (sel c"addButtonWithTitle:") [(ptr i8)] (ns c"Cancel"))
+    (let [answer (msg i64 alert (sel c"runModal") [])]
+      (release alert)
+      (= answer 1000))))
+
+(defn remove-project! [(index i64)] (-> void)
+  (let [s (state) all (.projects s)]
+    (cond (or (< index 0) (>= index (store/count all))) (do)
+          :else
+            (let [(mut panes) 0 id (u/retain (project-id index))]
+              (for [i 0 (board/count)] (when (= (.project (board/at i)) index) (set! panes (+ (load panes) 1))))
+              (when (confirm-removal? (store/get (store/at all index) c"name") (load panes))
+                (let [was-active (= index (.project (board/state)))
+                      next (projects/neighbor all (current-space) index)]
+                  (when (not was-active) (remember-camera!))
+                  (board/remove-project! index)
+                  (msg i64 all (sel c"removeObjectAtIndex:") [u64] (p/cast u64 index))
+                  (projects/forget! (.spaces s) id)
+                  (if was-active
+                      (choose-project! (if (>= next 0) (projects/removed-index next index) -1))
+                      (list!))))
+              (release id)))))
+
+;;; Apply the drag-reorder chrome recorded: the project at FROM moves to TO.
+(defn move-project! [] (-> void)
+  (let [all (.projects (state)) from (.move-from (chrome/state)) to (.move-to (chrome/state))]
+    (when (and (>= from 0) (< from (store/count all)) (>= to 0) (< to (store/count all)) (!= from to))
+      (let [moved (u/retain (store/at all from))]
+        (msg i64 all (sel c"removeObjectAtIndex:") [u64] (p/cast u64 from))
+        (msg i64 all (sel c"insertObject:atIndex:") [(ptr i8) u64] moved (p/cast u64 to))
+        (release moved))
+      (board/move-project! from to)
+      (list!))))
+
+(defn focus-mode! [] (-> void)
+  (board/toggle-focus!))
+
+(defn invoke! [(tag i64)] (-> void)
+  (extension-context!)
+  (let [b (board/state)
+        s (state)]
+    (cond (= tag 46) (shortcut-guide! true)
+          (= tag 45) (notice! (if (bindings/reload!) c"Keyboard shortcuts reloaded" c"Could not read keybindings.json"))
+          (= tag 1)
+            (when (need-project!) (board/add! 0 (ns c"Terminal") (current-directory)) (list!))
+          (= tag 2) (when (need-project!) (edit! 2 c"Open web page" (ns c"http://localhost:3000")))
+          (= tag 3)
+            (when (need-project!) (board/add! 2 (ns c"WebKit laboratory") (fixture-url)) (list!))
+          (= tag 4) (board/fit!)
+          (= tag 5)
+            (do
+              (set! (.camera b) (model/reset-zoom (.camera b)))
+              (board/layout!))
+          (or (= tag 6) (= tag 7))
+            (do
+              (set! (.camera b)
+                    (model/zoom-at (.camera b)
+                                   (Point
+                                     :x (/ (.width b) 2.0)
+                                     :y (/ (.height b) 2.0))
+                                   (if (= tag 6) 1.2 (/ 1.0 1.2))))
+              (board/layout!))
+          (= tag 8) (focus-mode!)
+          (= tag 9) (board/arrange!)
+          (= tag 10)
+            (if (and (!= (p/cast i64 (.settings (chrome/state))) 0)
+                     (= (p/cast i64 (msg (ptr i8) (.app s) (sel c"keyWindow") [])) (p/cast i64 (.settings (chrome/state)))))
+                (do (msg i64 (.settings (chrome/state)) (sel c"close") []) (do))
+                (do (board/close!) (list!)))
+          (= tag 11) (set! (.hand b) (not (.hand b)))
+          (= tag 12) (board/undo!)
+          (= tag 13) (new-project!)
+          (= tag 14) (palette! true)
+          (= tag 15) (palette! false)
+          (= tag 16)
+            (reload-extensions!)
+          (= tag 17) (next-theme!)
+          (= tag 18) (edit! 18 c"Theme file" (ns c"~/Library/Application Support/Lith/themes/custom.json"))
+          (= tag 19) (install-extension!)
+          (= tag 20) (board/redo!)
+          (= tag 21) (find-web!)
+          (= tag 22) (when (!= (p/cast i64 (.focused b)) 0) (edit! 22 c"Group · blank removes" (.group (.focused b))))
+          (= tag 44) (rename-project! (.project b))
+          (= tag 47) (new-space!)
+          (= tag 48) (rename-space!)
+          (= tag 49) (cycle-space! 1)
+          (= tag 50) (cycle-space! -1)
+          (= tag 51) (delete-space!)
+          (= tag 52) (toggle-hidden! (.project b))
+          (= tag 53) (do (set! (.show-hidden s) (not (.show-hidden s))) (list!))
+          (= tag 54) (remove-project! (.project b))
+          (= tag 56) (move-project!)
+          (= tag 57) (chrome/space-menu!)
+          (= tag 59) (dictate!)
+          (= tag palette/ASK)
+            (let [error (ask! (.prompt (palette/state)) (.agent (palette/state)) true)]
+              (when (!= (p/cast i64 error) 0) (notice! error)))
+          (= tag 61) (talk!)
+          (= tag 62) (edit-agents!)
+          (= tag (agent-tag)) (choose-agent! (nil))
+          (and (> tag (agent-tag)) (<= tag (+ (agent-tag) (store/count (.settings-agents s)))))
+            (choose-agent! (store/get (store/at (.settings-agents s) (- tag (agent-tag) 1)) c"id"))
+          (= tag 58) (if (board/refreshable? (.focused b)) (board/refresh! (.focused b))
+                         (notice! c"This pane has no page to refresh."))
+          (= tag 24) (when (!= (p/cast i64 (.focused b)) 0) (rename-pane! (.focused b)))
+          (= tag 23) (edit! 23 c"Show group" (ns c""))
+          (= tag 88) (edit-dismiss!)
+          (= tag 89) (edit-apply!)
+          (= tag 25) (command-menu! 0)
+          (= tag 26) (command-menu! 1)
+          (= tag 63) (console/toggle!)
+          (= tag 27) (do (set! (.hidden (chrome/state)) (not (.hidden (chrome/state)))) (set! (.width s) 0.0) (resize!))
+          (= tag 28) (settings!)
+          (= tag 29) (command-menu! 2)
+          (and (>= tag 30) (<= tag 35))
+            (let [names [c"themes/native-light.json" c"themes/native-dark.json" c"themes/basalt.json" c"themes/linen.json" c"themes/midnight.json" c"themes/light-table.json"]]
+              (select-theme! (runtime/join (paths/root) (get names (- tag 30)))))
+          (= tag 40) (set! (.hand b) false)
+          (= tag 41) (set! (.hand b) true)
+          (= tag 42) (command-menu! 3)
+          (= tag 43) (board/pin!)
+          (and (>= tag (settings-theme-tag)) (< tag (+ (settings-theme-tag) (store/count (.settings-themes s)))))
+            (select-theme! (store/get (store/at (.settings-themes s) (- tag (settings-theme-tag))) c"path"))
+          (>= tag (chrome/rename-tag)) (rename-project! (- tag (chrome/rename-tag)))
+          (>= tag (chrome/remove-tag)) (remove-project! (- tag (chrome/remove-tag)))
+          (>= tag (chrome/hide-tag)) (toggle-hidden! (- tag (chrome/hide-tag)))
+          (>= tag (chrome/space-tag)) (choose-space! (- tag (chrome/space-tag)))
+          (>= tag (chrome/project-tag)) (switch-project! (- tag (chrome/project-tag)))
+          (and (>= tag 70000) (< tag (+ 70000 (conversation/count)))) (conversation/show! (- tag 70000) true)
+          (and (>= tag 60000) (< tag 70000))
+            (if (ext/trash-package! (store/at (load (ext/catalog-cell)) (- tag 60000)))
+              (do (reload-extensions!) (notice! c"Extension moved to Trash."))
+              (notice! c"Could not move extension to Trash."))
+          (and (>= tag 50000) (< tag 60000))
+            (let [entry (store/at (load (ext/catalog-cell)) (- tag 50000))]
+              (when (store/kind? entry c"NSDictionary")
+                (if (ext/set-disabled! (store/get entry c"id") (not (store/flag? entry c"disabled")))
+                  (reload-extensions!) (notice! c"Could not save extension settings"))))
+          (>= tag 2000)
+            (let [offset (- tag 2000)
+                  worker (/ offset 100)
+                  index (% offset 100)]
+              (when (< worker (ext/count))
+                (ext/command! worker
+                              (store/get (store/at (.commands (ext/at worker))
+                                                   index)
+                                         c"id")
+                              (nil))
+                0))
+          (= tag 99) (set! (.running s) false)
+          (>= tag 1000)
+            (let [i (- tag 1000)]
+              (when (< i (board/count))
+                (switch-project! (.project (board/at i)))
+                (board/reveal! (board/at i))))
+          :else (do))
+    (set! (.dirty b) true)
+    (do)))
+
+(defn action [(self (ptr i8)) (cmd (ptr i8)) (sender (ptr i8))] (-> void)
+  (when (or (= (msg i64 sender (sel c"tag") []) 29) (= (msg i64 sender (sel c"tag") []) 10) (= (msg i64 sender (sel c"tag") []) 43))
+    (for [i 0 (board/count)]
+      (let [v (board/at i)]
+        (when (or (= (p/cast i64 sender) (p/cast i64 (.menu v))) (= (p/cast i64 sender) (p/cast i64 (.close v)))) (board/focus! v)))))
+  (invoke! (msg i64 sender (sel c"tag") [])))
+
+(defn menu-item! [(menu (ptr i8)) (title (ptr i8)) (key (ptr i8)) (tag i64)]
+  (-> void)
+  (let [item
+          (msg (ptr i8)
+               (msg (ptr i8) (class c"NSMenuItem") (sel c"alloc") [])
+               (sel c"initWithTitle:action:keyEquivalent:")
+               [(ptr i8) (ptr i8) (ptr i8)]
+               (ns title)
+               (sel c"action:")
+               (ns key))]
+    (msg i64 item (sel c"setTarget:") [(ptr i8)] (.target (state)))
+    (msg i64 item (sel c"setTag:") [i64] tag)
+    (msg i64 menu (sel c"addItem:") [(ptr i8)] item)
+    (release item)
+    (do)))
+
+(defn menus! [] (-> void)
+  (let [bar (new c"NSMenu")
+        app-menu (new c"NSMenu")
+        file-menu (new c"NSMenu")
+        space-menu (new c"NSMenu")
+        edit (new c"NSMenu")
+        view-menu (new c"NSMenu")
+        v (new c"NSMenuItem")
+        w (new c"NSMenuItem")
+        a (new c"NSMenuItem")
+        f (new c"NSMenuItem")
+        e (new c"NSMenuItem")]
+    (msg i64 a (sel c"setSubmenu:") [(ptr i8)] app-menu)
+    (msg i64 f (sel c"setSubmenu:") [(ptr i8)] file-menu)
+    (msg i64 f (sel c"setTitle:") [(ptr i8)] (ns c"File"))
+    (msg i64 w (sel c"setSubmenu:") [(ptr i8)] space-menu)
+    (msg i64 w (sel c"setTitle:") [(ptr i8)] (ns c"Workspace"))
+    (msg i64 e (sel c"setSubmenu:") [(ptr i8)] edit)
+    (msg i64 e (sel c"setTitle:") [(ptr i8)] (ns c"Edit"))
+    (msg i64 bar (sel c"addItem:") [(ptr i8)] a)
+    (msg i64 bar (sel c"addItem:") [(ptr i8)] f)
+    (msg i64 v (sel c"setSubmenu:") [(ptr i8)] view-menu)
+    (msg i64 v (sel c"setTitle:") [(ptr i8)] (ns c"View"))
+    (msg i64 bar (sel c"addItem:") [(ptr i8)] e)
+    (msg i64 bar (sel c"addItem:") [(ptr i8)] v)
+    (msg i64 bar (sel c"addItem:") [(ptr i8)] w)
+    ;; ⌃⌘S, the standard macOS sidebar shortcut.
+    (menu-item! view-menu c"Toggle Sidebar" c"s" 27)
+    (msg i64 (msg (ptr i8) view-menu (sel c"itemAtIndex:") [i64] 0)
+         (sel c"setKeyEquivalentModifierMask:") [u64] 1310720)
+    ;; ⌃`, Sublime Text's console shortcut. shortcut! takes it before a terminal can.
+    (menu-item! view-menu c"Toggle Console" c"`" 63)
+    (msg i64 (msg (ptr i8) view-menu (sel c"itemAtIndex:") [i64] 1)
+         (sel c"setKeyEquivalentModifierMask:") [u64] 262144)
+    (menu-item! space-menu c"New Project…" c"o" 13)
+    (menu-item! space-menu c"Rename Project" c"" 44)
+    (menu-item! space-menu c"Hide Project from Workspace" c"" 52)
+    (menu-item! space-menu c"Remove Project…" c"" 54)
+    (msg i64 space-menu (sel c"addItem:") [(ptr i8)] (msg (ptr i8) (class c"NSMenuItem") (sel c"separatorItem") []))
+    (menu-item! space-menu c"New Workspace" c"N" 47)
+    (menu-item! space-menu c"Rename Workspace" c"" 48)
+    (menu-item! space-menu c"Next Workspace" c"}" 49)
+    (menu-item! space-menu c"Previous Workspace" c"{" 50)
+    (menu-item! space-menu c"Delete Workspace" c"" 51)
+    (menu-item! space-menu c"Show Hidden Projects" c"" 53)
+    (menu-item! app-menu c"Settings…" c"," 28)
+    (menu-item! app-menu c"Quit Lith (keep sessions)" c"q" 99)
+    (menu-item! file-menu c"New Terminal" c"t" 1)
+    (menu-item! file-menu c"Open Web Page…" c"l" 2)
+    (menu-item! file-menu c"Find Pane…" c"p" 14)
+    (menu-item! file-menu c"Overview" c"" 4)
+    (menu-item! file-menu c"Zoom In" c"+" 6)
+    (menu-item! file-menu c"Zoom Out" c"-" 7)
+    (menu-item! file-menu c"Actual Size" c"0" 5)
+    ;; ⌘⇧0 too. A menu item has one shortcut, so the second is an item that is not shown.
+    (menu-item! file-menu c"Actual Size" c"0" 5)
+    (let [second (msg (ptr i8) (msg (ptr i8) file-menu (sel c"itemArray") []) (sel c"lastObject") [])]
+      (msg i64 second (sel c"setKeyEquivalentModifierMask:") [u64] 1179648)
+      (msg i64 second (sel c"setAllowsKeyEquivalentWhenHidden:") [i8] (: 1 i8))
+      (msg i64 second (sel c"setHidden:") [i8] (: 1 i8)))
+    (menu-item! file-menu c"Refresh Pane" c"" 58)
+    (menu-item! file-menu c"Close Pane" c"w" 10)
+    (menu-item! file-menu c"Extension Commands…" c"k" 15)
+    (menu-item! file-menu c"Command Palette…" c"P" 15)
+    (menu-item! file-menu c"Say a Command or Ask an Agent" c"K" 61)
+    (menu-item! file-menu c"Install Extension…" c"" 19)
+    (menu-item! file-menu c"Reload Keyboard Shortcuts" c"" 45)
+    (menu-item! file-menu c"Reload Extensions" c"" 16)
+    (menu-item! file-menu c"Next Theme" c"" 17)
+    (menu-item! file-menu c"Load Theme…" c"" 18)
+    (menu-item! file-menu c"Rename Pane…" c"" 24)
+    (menu-item! file-menu c"Group Pane…" c"" 22)
+    (menu-item! file-menu c"Show Group…" c"" 23)
+    (menu-item! file-menu c"Undo layout" c"" 12)
+    (menu-item! file-menu c"Redo layout" c"" 20)
+    (menu-item! file-menu c"Find in Web Pane…" c"f" 21)
+    (menu-item! file-menu c"WebKit Laboratory" c"" 3)
+    (let [names [c"Cut" c"Copy" c"Paste" c"Select All"]
+          selectors [c"cut:" c"copy:" c"paste:" c"selectAll:"]
+          keys [c"x" c"c" c"v" c"a"]]
+      (for [i 0 4]
+        (let [item
+                (msg (ptr i8)
+                     (msg (ptr i8) (class c"NSMenuItem") (sel c"alloc") [])
+                     (sel c"initWithTitle:action:keyEquivalent:")
+                     [(ptr i8) (ptr i8) (ptr i8)]
+                     (ns (get names i))
+                     (sel (get selectors i))
+                     (ns (get keys i)))]
+          (msg i64 edit (sel c"addItem:") [(ptr i8)] item)
+          (release item))))
+    (msg i64 edit (sel c"addItem:") [(ptr i8)] (msg (ptr i8) (class c"NSMenuItem") (sel c"separatorItem") []))
+    (menu-item! edit c"Dictate" c"T" 59)
+    (msg i64 (.app (state)) (sel c"setMainMenu:") [(ptr i8)] bar)
+    (release a)
+    (release f)
+    (release e)
+    (release v)
+    (release view-menu)
+    (release w)
+    (release space-menu)
+    (release app-menu)
+    (release file-menu)
+    (release edit)
+    (release bar)
+    (do)))
+
+(defn save! [] (-> void)
+  (remember-camera!)
+  (let [d (store/dictionary) s (state)]
+    (store/put! d c"version" (store/number 3.0))
+    (store/put! d c"projects" (.projects s))
+    (store/put! d c"workspaces" (.spaces s))
+    (store/put! d c"workspace" (store/number (p/cast f64 (.space s))))
+    (store/put! d c"showHidden" (store/flag (.show-hidden s)))
+    (store/put! d c"panes" (board/save))
+    (store/put! d c"extensions" (ext/snapshot))
+    (store/put! d c"themePath" (.theme-path s))
+    (store/put! d
+                c"selected"
+                (store/number (p/cast f64 (.project (board/state)))))
+    (when (store/write! d) (set! (.dirty (board/state)) false))
+    (set! (.last-save s) (CACurrentMediaTime))
+    (do)))
+
+;;; Open what is in SAVED, or a first workspace if it is nil.
+(defn restore! [(saved (ptr i8))] (-> void)
+  (let [s (state)]
+    (ext/setup! (store/get saved c"extensions"))
+    (if (= (p/cast i64 saved) 0)
+        (do
+          (set! (.projects s) (new c"NSMutableArray"))
+          (set! (.spaces s) (new c"NSMutableArray"))
+          (store/add! (.spaces s) (projects/workspace (ns c"Main")))
+          (store/add! (.projects s)
+                      (projects/project (ns c"Home")
+                                        (msg (ptr i8) (ns c"~") (sel c"stringByExpandingTildeInPath") [])
+                                        (store/at (.spaces s) 0)))
+          (do))
+        (do
+          (set! (.projects s) (u/retain (store/get saved c"projects")))
+          (set! (.spaces s) (u/retain (store/get saved c"workspaces")))
+          (set! (.space s) (p/cast i64 (store/value saved c"workspace")))
+          (set! (.show-hidden s) (store/flag? saved c"showHidden"))
+          (do)))
+    (let [panes (store/get saved c"panes")]
+      (for [i 0 (store/count panes)]
+        (let [d (store/at panes i)
+              k (p/cast i64 (store/value d c"kind"))]
+          (when (and (sessions/valid-id? (store/get d c"id"))
+                     (>= k 0)
+                     (<= k 4))
+            (let [v
+                    (board/create-in! k
+                                   (u/text (store/get d c"title"))
+                                   (u/text (store/get d c"target"))
+                                   (store/get d c"id")
+                                   (rect (max 0.0 (store/value d c"x"))
+                                         (max 0.0 (store/value d c"y"))
+                                         (max (if (or (= k 3) (= k 4)) 180.0 340.0)
+                                              (min 4000.0
+                                                   (store/value d c"w")))
+                                         (max (if (or (= k 3) (= k 4)) 80.0 240.0)
+                                              (min 4000.0
+                                                   (store/value d c"h"))))
+                                   (p/cast i64 (store/value d c"project")))]
+              (board/set-group! v (u/text (store/get d c"group"))) (board/restore-pin! v d))
+            0))))
+    (choose-project! (p/cast i64 (store/value saved c"selected")))
+    (when (= (p/cast i64 saved) 0)
+      (board/add! 0 (ns c"Terminal") (current-directory))
+      (if (.enabled (probe/state))
+          (do (board/add! 2 (ns c"WebKit laboratory") (fixture-url)) (do))
+          (set! (.welcome-pending s) true))
+      (board/fit!))
+    (shortcut-guide! false)
+    (list!)))
+
+;;; How far the title bar reaches into the content, which fills the whole window. Zero
+;;; in full screen, where the title bar hides.
+(defn titlebar-inset [] (-> f64)
+  (let [s (state)
+        r (msg Rect (.root s) (sel c"bounds") [])
+        layout (msg Rect (.window s) (sel c"contentLayoutRect") [])]
+    (max 0.0 (- (.h r) (+ (.y layout) (.h layout))))))
+
+;;; The input bar sits at the top of the canvas, below the title bar.
+(defn place-editor! [] (-> void)
+  (let [s (state) side (chrome/sidebar-width) inset (titlebar-inset)]
+    (frame! (.editor s) (rect side (- (.height s) inset 52.0) (- (.width s) side) 52.0)) (do)))
+
+(defn resize! [] (-> void)
+  (let [s (state)
+        r (msg Rect (.root s) (sel c"bounds") [])
+        b (board/state)
+        inset (titlebar-inset)]
+    (when (or (!= (.width s) (.w r)) (!= (.height s) (.h r)))
+      (set! (.width s) (.w r))
+      (set! (.height s) (.h r))
+      ;; The sidebar runs the full height, under the traffic lights; the canvas
+      ;; stops below the title bar, which stays a place to drag the window.
+      (chrome/resize! (.w r) (.h r) inset)
+      (place-editor!)
+      (let [side (chrome/sidebar-width) below (console/height) high (- (.h r) inset below)]
+        (console/place! side (- (.w r) side))
+        (frame! (.view b) (rect side below (- (.w r) side) high))
+        (conversation/place! (rect side below (- (.w r) side) high))
+        (chrome/place-empty! (- (.w r) side) high)
+        (set! (.width b) (- (.w r) side))
+        (set! (.height b) high))
+      (board/layout!))))
+
+;;; Make the window and open SAVED in it.
+(defn setup! [(saved (ptr i8))] (-> void)
+  (let [s (state)
+        app
+          (msg (ptr i8) (class c"NSApplication") (sel c"sharedApplication") [])
+        window
+          (msg (ptr i8)
+               (msg (ptr i8) (class c"NSWindow") (sel c"alloc") [])
+               (sel c"initWithContentRect:styleMask:backing:defer:")
+               [Rect u64 u64 i8]
+               (rect 80.0 80.0 1380.0 880.0)
+               ;; Titled, closable, miniaturizable, resizable, full-size content view.
+               32783
+               2
+               (: 0 i8))
+        root (msg (ptr i8) window (sel c"contentView") [])
+        cls (objc_allocateClassPair (class c"NSObject") c"LithActions" 0)]
+    (set! (.app s) app)
+    (set! (.window s) window)
+    (set! (.root s) root)
+    (set! (.running s) true)
+    (method! cls c"windowDidResize:" (p/cast (ptr i8) (fnptr-of window-resized)) c"v@:@")
+    (method! cls c"controlTextDidEndEditing:" (p/cast (ptr i8) (fnptr-of rename-ended)) c"v@:@")
+    (method! cls c"renameRow:" (p/cast (ptr i8) (fnptr-of rename-row)) c"v@:@")
+    (method! cls c"action:" (p/cast (ptr i8) (fnptr-of action)) c"v@:@")
+    (method! cls c"control:textView:doCommandBySelector:" (p/cast (ptr i8) (fnptr-of edit-command)) c"c@:@@:")
+    (objc_registerClassPair cls)
+    (set! (.target s) (new c"LithActions"))
+    (msg i64 window (sel c"setDelegate:") [(ptr i8)] (.target s))
+    (msg i8 app (sel c"setActivationPolicy:") [i64] 0)
+    (msg i64 window (sel c"setReleasedWhenClosed:") [i8] (: 0 i8))
+    (msg i64 window (sel c"setTitle:") [(ptr i8)] (ns c"Lith"))
+    ;; One unified surface: the title bar is transparent and untitled, and the
+    ;; sidebar's workspace switcher names where you are.
+    (msg i64 window (sel c"setTitlebarAppearsTransparent:") [i8] (: 1 i8))
+    (msg i64 window (sel c"setTitleVisibility:") [i64] 1)
+    (msg i64 window (sel c"setMinSize:") [Size] (Size :w 900.0 :h 560.0))
+    (msg i64
+         window
+         (sel c"setAppearance:")
+         [(ptr i8)]
+         (msg (ptr i8)
+              (class c"NSAppearance")
+              (sel c"appearanceNamed:")
+              [(ptr i8)]
+              (ns c"NSAppearanceNameDarkAqua")))
+    (msg i64 root (sel c"setWantsLayer:") [i8] (: 1 i8))
+    (msg i64 window (sel c"setAcceptsMouseMovedEvents:") [i8] (: 1 i8))
+    (chrome/setup! window root (.target s))
+    (console/setup! root (p/cast (ptr i8) (fnptr-of console-moved)) (.status (chrome/state)))
+    (set! (.sidebar s) (.sidebar (chrome/state)))
+    (set! (.status s) (.status (chrome/state)))
+    (board/setup! root (rect 220.0 0.0 1160.0 824.0))
+    (chrome/empty-state! (.view (board/state)))
+    (conversation/attach! window)
+    (set! (.actions (board/state)) (.target s))
+    (bindings/reload!)
+    (menus!)
+    (speech/setup! (p/cast (ptr i8) (fnptr-of control-wake)))
+    (agents/setup! (p/cast (ptr i8) (fnptr-of control-wake)))
+    (set! (.asks s) (new c"NSMutableArray"))
+    (msg i64 app (sel c"finishLaunching") [])
+    (msg i64 window (sel c"makeKeyAndOrderFront:") [(ptr i8)] (nil))
+    (msg i64 app (sel c"activateIgnoringOtherApps:") [i8] (: 1 i8))
+    (let [terminals (!= (p/cast i64 (terminal/start!)) 0)]
+      (restore! saved)
+      (apply-theme!)
+      (when (not terminals) (notice! c"Terminals couldn't be started.")))))
+
+;;; The console opened, closed or changed height: the canvas makes room.
+(defn console-moved [] (-> void)
+  (set! (.width (state)) 0.0)
+  (resize!))
+
+;;; Another thread has something for the main loop: end its wait for an event.
+(defn control-wake [] (-> void)
+  (let [pool (new c"NSAutoreleasePool")]
+    (msg i64 (.app (state)) (sel c"postEvent:atStart:") [(ptr i8) i8]
+         (msg (ptr i8) (class c"NSEvent")
+              (sel c"otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:")
+              [u64 Point u64 f64 i64 (ptr i8) i16 i64 i64]
+              15 (Point :x 0.0 :y 0.0) 0 0.0 0 (nil) 0 0 0)
+         (: 0 i8))
+    (release pool)))
+
+;;; Open the saved layout and run until Lith quits. ALONE is whether the lock keeps others out.
+(defn run! [(alone bool)] (-> void)
+  (let [opened (layout/open!)
+        saved (.layout opened)
+        saved-theme (store/get saved c"themePath")]
+    (set! (.theme-path (state))
+          (u/retain (if (store/kind? saved-theme c"NSString")
+                        saved-theme
+                        (runtime/join (paths/root) c"themes/native-light.json"))))
+    (when (not (theme/load! (.theme-path (state))))
+      (printf c"Lith: theme not applied: %s\n" (utf8 (u/text (theme/error))))
+      (theme/load! (u/resource c"themes/basalt.json")))
+    (remember-theme-sources!)
+    (theme/push-text-style!)
+    (write-terminal-theme!)
+    (setup! saved)
+    (let [problem (layout/notice (.source opened))]
+      (cond (!= (p/cast i64 problem) 0) (explain! problem (layout/details (.source opened)))
+            (not alone) (explain! c"Changes can't be saved" c"Lith's folder can't be written. What you change now is gone when you quit.")
+            :else (do)))
+    (set! (.control (state))
+          (remote/listen! (utf8 (runtime/join (paths/root)
+                                              c"control/socket"))))
+    (when (!= (p/cast i64 (.control (state))) 0)
+      (remote/watch! (.control (state)) (p/cast (ptr i8) (fnptr-of control-wake))))
+    (resize!)
+    (while (and (.running (state))
+                (!= (msg i8 (.window (state)) (sel c"isVisible") [])
+                    (: 0 i8)))
+      (let [frame-pool (new c"NSAutoreleasePool")
+            event
+              (msg (ptr i8)
+                   (.app (state))
+                   (sel c"nextEventMatchingMask:untilDate:inMode:dequeue:")
+                   [u64 (ptr i8) (ptr i8) i8]
+                   (p/cast u64 -1)
+                   (msg (ptr i8)
+                        (class c"NSDate")
+                        (sel c"dateWithTimeIntervalSinceNow:")
+                        [f64]
+                        (cond (or (ext/working?) (< (CACurrentMediaTime) (.interactive-until (state)))) 0.008
+                              (conversation/working?) 0.03
+                              :else 0.2))
+                   (ns c"kCFRunLoopDefaultMode")
+                   (: 1 i8))]
+        (when (!= (p/cast i64 event) 0)
+          (when (!= (msg i64 event (sel c"type") []) 15)
+            (set! (.interactive-until (state)) (+ (CACurrentMediaTime) 0.5)))
+          (when (not (or (and (not (dictation-key? event)) (speech/event! event (palette-event? event))) (shortcut! event) (and (or (and (> (.drag (board/state)) 0) (or (= (msg i64 event (sel c"type") []) 6) (= (msg i64 event (sel c"type") []) 2))) (and (not (editor-event? event)) (not (conversation/owns-event? event)) (= (p/cast i64 (msg (ptr i8) event (sel c"window") [])) (p/cast i64 (.window (state)))) (not (window-frame-event? event)))) (board/handle! event))))
+            (msg i64 (.app (state)) (sel c"sendEvent:") [(ptr i8)] event)
+            0)
+          (board/hover! event (.window (state))))
+        (when (.rename-pending (board/state))
+          (set! (.rename-pending (board/state)) false) (invoke! 24))
+        (when (.menu-pending (board/state))
+          (set! (.menu-pending (board/state)) false) (command-menu! 4))
+        (resize!)
+        (control-poll!)
+        (extension-events!)
+        (watch-theme!)
+        (agents-found!)
+        (conversation/pump!)
+        (speech/pump! (.root (state)) (msg Rect (.view (board/state)) (sel c"frame") []))
+        (when (and (.palette-for-speech (state)) (speech/listening?))
+          (set! (.palette-for-speech (state)) false)
+          (when (not (palette/open?)) (palette! false)))
+        (palette/pump!)
+        (when (> (.pending (palette/state)) 0)
+          (let [tag (.pending (palette/state))]
+            (set! (.pending (palette/state)) 0) (invoke! tag)))
+        (probe/tick!)
+        (when (.done (probe/state)) (set! (.running (state)) false))
+        (when (and (= (.drag (board/state)) 0) (.dirty (board/state))
+                   (> (- (CACurrentMediaTime) (.last-save (state))) 1.0))
+          (save!))
+        (msg i64 (.app (state)) (sel c"updateWindows") [])
+        (release frame-pool)))
+    (speech/dispose!)
+    (conversation/stop-all!)
+    (let [deadline (+ (CACurrentMediaTime) 4.0)]
+      (while (and (ext/working?) (< (CACurrentMediaTime) deadline))
+        (let [drain-pool (new c"NSAutoreleasePool")]
+          (extension-events!)
+          (msg i64
+               (msg (ptr i8)
+                    (class c"NSRunLoop")
+                    (sel c"currentRunLoop")
+                    [])
+               (sel c"runUntilDate:")
+               [(ptr i8)]
+               (msg (ptr i8)
+                    (class c"NSDate")
+                    (sel c"dateWithTimeIntervalSinceNow:")
+                    [f64]
+                    0.01))
+          (release drain-pool))))
+    (when (!= (p/cast i64 (.control (state))) 0)
+      (remote/close! (.control (state))))
+    (save!)
+    (board/free!)
+    (ext/dispose!)
+    (terminal/stop!)))
+
+(defn main [] (-> i64)
+  (let [pool (new c"NSAutoreleasePool")
+        bundle
+          (msg (ptr i8)
+               (msg (ptr i8) (class c"NSBundle") (sel c"mainBundle") [])
+               (sel c"bundlePath")
+               [])]
+    (let [args
+            (msg (ptr i8)
+                 (msg (ptr i8) (class c"NSProcessInfo") (sel c"processInfo") [])
+                 (sel c"arguments")
+                 [])]
+      (when (and (= (store/count args) 4)
+                 (u/equal? (store/at args 1) (ns c"--probe")))
+        (setenv c"LITH_DATA_DIR" (utf8 (store/at args 2)) 1)
+        (setenv c"LITH_SESSION_DIR"
+                (utf8 (runtime/join (store/at args 2) c"sessions"))
+                1)
+        (probe/start! (store/at args 3))))
+    (runtime/remember-launch-directory!)
+    (paths/setup!)
+    (match (instance/claim!)
+      (instance/Shown [] (do (printf c"Lith is already open.\n") (do)))
+      (instance/Mine [] (run! true))
+      (instance/Unlocked [] (run! false)))
+    (release pool)
+    0))
+
+(defn extension-events! [] (-> void)
+  (extension-context!)
+  (ext/poll!)
+  (when (and (.welcome-pending (state))
+             (> (ext/count) 0)
+             (>= (ext/index-of (ns c"lith.essentials")) 0)
+             (not (.busy (ext/at (ext/index-of (ns c"lith.essentials"))))))
+    (when (ext/command! (ext/index-of (ns c"lith.essentials")) (ns c"welcome.open") (nil))
+      (set! (.welcome-pending (state)) false)))
+  (let [pending (store/array)]
+    (for [i 0 (board/count)]
+      (let [v (board/at i)]
+        (when (and (= (.kind v) 1) (!= (p/cast i64 (.web v)) 0))
+          (let [opens (.opens (.web v))]
+            (for [j 0 (store/count opens)]
+              (let [d (store/dictionary)]
+                (store/put! d c"url" (store/at opens j))
+                (store/put! d c"project" (store/number (p/cast f64 (.project v))))
+                (store/add! pending d)))
+            (msg i64 opens (sel c"removeAllObjects") [])
+            (do)))))
+    ;; A page opened from a web pane opens in that pane's project.
+    (for [i 0 (store/count pending)]
+      (let [d (store/at pending i) project (p/cast i64 (store/value d c"project"))]
+        (if (= project (.project (board/state)))
+            (do (board/add! 1 (ns c"Browser") (store/get d c"url")) (do))
+            (do (board/create-in! 1 (ns c"Browser") (store/get d c"url") (sessions/identifier)
+                                  (rect 24.0 24.0 680.0 500.0) project) (do)))
+        (list!))))
+  (for [i 0 (board/count)]
+    (let [v (board/at i)]
+      (when (and (= (.kind v) 4) (!= (p/cast i64 (.web v)) 0))
+        (let [w (.web v)
+              worker
+                (ext/index-of (store/get (u/parse (.target v)) c"extension"))]
+          (for [j 0 (store/count (.messages w))]
+            (let [message (store/at (.messages w) j)]
+              (when (u/equal? (store/get message c"op") (ns c"log"))
+                (console/extension! (u/append (store/get (u/parse (.target v)) c"extension") (ns c" page"))
+                                    (if (store/kind? (store/get message c"level") c"NSString") (utf8 (store/get message c"level")) c"log")
+                                    (u/text (store/get message c"text"))))
+              (when (u/equal? (store/get message c"op") (ns c"command"))
+                (set! (.interactive-until (state)) (+ (CACurrentMediaTime) 0.5))
+                (when (not (ext/command-from! worker
+                              (u/text (store/get message c"command"))
+                              (store/get message c"argument") (.id v) (store/get message c"id")
+                              (store/get (store/at (.projects (state)) (.project v)) c"directory") (.project v)
+                              (project-id (.project v))))
+                  (let [reply (store/dictionary)]
+                    (when (store/kind? (store/get message c"id") c"NSString")
+                      (store/put! reply c"id" (store/get message c"id")) (do))
+                    (store/put! reply c"ok" (store/flag false))
+                    (store/put! reply c"error" (ns c"Extension is unavailable or its queue is full"))
+                    (web/reply! w reply)))
+                0)))
+          (msg i64 (.messages w) (sel c"removeAllObjects") [])
+          (do)))))
+  (let [effects (load (ext/events))]
+    (set! (.layout-deferred (board/state)) true)
+    (for [i 0 (store/count effects)]
+      (let [e (store/at effects i)
+            op (store/get e c"op")
+            worker (p/cast i64 (store/value e c"worker"))
+            ;; -1 when the originating project was removed while the command ran.
+            workspace (projects/index-of (.projects (state)) (store/get (store/get e c"workspace") c"id"))]
+        (cond (and (u/equal? op (ns c"rpc")) (u/equal? (store/get e c"pane") (ext/control-pane)))
+                (pipe-replied! e)
+              (u/equal? op (ns c"rpc"))
+                (for [j 0 (board/count)]
+                  (let [pane (board/at j)]
+                    (when (and (u/equal? (.id pane) (store/get e c"pane"))
+                               (!= (p/cast i64 (.web pane)) 0))
+                      (web/reply! (.web pane) e))))
+              ;; Choosing a theme concerns the app, not the project the command ran in.
+              (u/equal? op (ns c"theme-select")) (select-theme-file! (store/get e c"file"))
+              (and (< workspace 0) (not (u/equal? op (ns c"notify")))) (do)
+              (u/equal? op (ns c"terminal"))
+                (do (extension-pane! e workspace 0 (store/get (store/get e c"workspace") c"directory")) (list!))
+              (u/equal? op (ns c"reveal"))
+                (when (= workspace (.project (board/state)))
+                  (for [j 0 (board/count)]
+                    (let [pane (board/at j)]
+                      (when (and (= (.project pane) workspace) (u/equal? (.id pane) (store/get e c"id")))
+                        (board/reveal! pane)))))
+              (u/equal? op (ns c"web"))
+                (do
+                  (extension-pane! e workspace 1 (u/text (store/get e c"url")))
+                  (list!))
+              (u/equal? op (ns c"panel-hide"))
+                (for [j 0 (board/count)]
+                  (let [v (board/at j)]
+                    (when (and (= (.kind v) 4) (= (.project v) workspace) (not (.suppressed v)) (not (.pinned v)))
+                      (let [target (u/parse (.target v))]
+                        (when (and (u/equal? (store/get target c"extension") (store/get e c"extension"))
+                                   (u/equal? (store/get target c"id") (store/get e c"id")))
+                          (when (= (p/cast i64 (.focused (board/state))) (p/cast i64 v))
+                            (board/end-focus!) (set! (.focused (board/state)) (p/cast (ptr board/Pane) 0)))
+                          (set! (.suppressed v) true) (set! (.dirty (board/state)) true) (board/layout!) (list!))))))
+              (u/equal? op (ns c"panel-update"))
+                (for [j 0 (board/count)]
+                  (let [v (board/at j)]
+                    (when (and (= (.kind v) 4) (= (.project v) workspace))
+                      (let [target (u/parse (.target v))]
+                        (when (and (u/equal? (store/get target c"extension") (store/get e c"extension"))
+                                   (u/equal? (store/get target c"id") (store/get e c"id")))
+                          (if (!= (p/cast i64 (.web v)) 0)
+                            (let [payload (u/json e)]
+                              (web/evaluate! (.web v) (u/append (u/append (ns c"window.lithReceivePanelUpdate?.(") payload) (ns c")")))
+                              (release payload))
+                            (do
+                              (release (.initial-update v))
+                              (set! (.initial-update v) (u/retain (store/get e c"value"))))))))))
+              (u/equal? op (ns c"html"))
+                (when (!= (p/cast i64 (ext/html-url e)) 0)
+                  (let [(mut found) false]
+                    (for [j 0 (board/count)]
+                      (let [v (board/at j)
+                            previous (u/parse (.target v))]
+                        (when (and (= (.kind v) 4)
+                                   (= (.project v) workspace)
+                                   (u/equal? (store/get previous c"extension")
+                                             (store/get e c"extension"))
+                                   (u/equal? (store/get previous c"id")
+                                             (store/get e c"id")))
+                          (let [title (store/get e c"title")]
+                            (when (and (store/flag? e c"flow") (store/kind? title c"NSString")
+                                       (u/equal? (.title v) (store/get previous c"title")) (not (u/equal? title (.title v))))
+                              (release (.title v)) (set! (.title v) (u/retain title))
+                              (board/set-group! v (.group v))
+                              (msg i64 (.close v) (sel c"setAccessibilityLabel:") [(ptr i8)] (u/append (ns c"Close ") title))
+                              (store/put! previous c"title" title)
+                              (release (.target v)) (set! (.target v) (u/json previous))
+                              (set! (.dirty (board/state)) true) (list!)))
+                          (when (.suppressed v) (set! (.suppressed v) false) (set! (.dirty (board/state)) true) (board/layout!) (list!))
+                          (let [bounds (store/get e c"bounds") old (tool-bounds (store/get previous c"bounds")) r (.bounds v)]
+                            (when (and (or (store/flag? e c"arrange") (not (u/equal? (store/get previous c"bounds") bounds))) (or (store/flag? e c"arrange")
+                                       (and (store/flag? e c"flow") (= (.x r) (.x old)) (= (.y r) (.y old))
+                                            (= (.w r) (.w old)) (= (.h r) (.h old)))) (not (.pinned v))
+                                       (> (store/value bounds c"width") 0.0) (> (store/value bounds c"height") 0.0))
+                              (store/put! previous c"bounds" bounds)
+                              (release (.target v)) (set! (.target v) (u/json previous))
+                              (set! (.bounds v) (tool-bounds bounds))
+                              (set! (.dirty (board/state)) true) (board/layout!)))
+                          (when (and (= workspace (.project (board/state))) (= (p/cast i64 (store/get e c"bounds")) 0) (not (store/flag? e c"background"))) (board/reveal! v))
+                          (set! found true))))
+                    (when (and (not (load found)) (not (store/flag? e c"existingOnly")))
+                      (let [encoded (u/json e)]
+                        (extension-pane! e workspace 4 encoded)
+                        (release encoded)
+                        (list!)))))
+              (u/equal? op (ns c"notify"))
+                (do
+                  (console/extension! (store/get e c"extension") c"info" (u/text (store/get e c"message")))
+                  (msg i64
+                       (.status (state))
+                       (sel c"setStringValue:")
+                       [(ptr i8)]
+                       (u/text (store/get e c"message")))
+                  (do))
+              (and (u/equal? op (ns c"panel"))
+                   (panel/valid-view? (store/get e c"view") 0))
+                (let [(mut found) false]
+                  (for [j 0 (board/count)]
+                    (let [v (board/at j)]
+                      (when (and (= (.kind v) 3)
+                                 (= (.project v) workspace)
+                                 (u/equal? (store/get (.model (.panel v)) c"extension") (store/get e c"extension"))
+                                 (u/equal? (store/get (.model (.panel v)) c"id")
+                                           (store/get e c"id")))
+                        (panel/update! (.panel v) e)
+                        (release (.target v))
+                        (set! (.target v) (u/json e))
+                        (when (store/flag? e c"reveal") (when (= workspace (.project (board/state))) (board/reveal! v)))
+                        (set! found true))))
+                  (when (not (load found))
+                    (let [encoded (u/json e)]
+                      (extension-pane! e workspace 3 encoded)
+                      (release encoded)
+                      (list!))))
+              :else (do))))
+    (set! (.layout-deferred (board/state)) false)
+    (when (.layout-pending (board/state)) (set! (.layout-pending (board/state)) false) (board/layout!))
+    (when (.list-pending (board/state)) (set! (.list-pending (board/state)) false) (list!))
+    (msg i64 effects (sel c"removeAllObjects") []))
+  (when (load (ext/changed))
+    (set! (.dirty (board/state)) true)
+    (set! (ext/changed) false)
+    (for [i 0 (ext/count)]
+      (let [w (ext/at i)]
+        ;; Which extension, and what went wrong. All of it is in the console.
+        (when (!= (p/cast i64 (.error w)) 0)
+          (msg i64
+               (.status (state))
+               (sel c"setStringValue:")
+               [(ptr i8)]
+               (u/append (u/append (ext/id-of w) (ns c": "))
+                         (msg (ptr i8) (.error w) (sel c"stringByReplacingOccurrencesOfString:withString:") [(ptr i8) (ptr i8)]
+                              (ns c"Error: ") (ns c""))))
+          0))))
+  (do))
+
+(defn write-terminal-theme! [] (-> void)
+  (msg i8
+       (theme/terminal-config)
+       (sel c"writeToFile:atomically:encoding:error:")
+       [(ptr i8) i8 u64 (ptr i8)]
+       (ns c"build/active-theme.ghostty")
+       (: 1 i8)
+       4
+       (nil))
+  (do))
+
+;;; Recolor and refont the native views under VIEW; PRIOR is the UI scale they were
+;;; styled at.
+(defn theme-views! [(view (ptr i8)) (prior f64)] (-> void)
+  (when (not (store/kind? view c"WKWebView"))
+    (when (store/kind? view c"NSTextField")
+      (theme/foreground! view (if (muted-label? view) c"muted" c"text"))
+      (restyle-font! view prior))
+    (when (store/kind? view c"NSButton")
+      (msg i64
+           view
+           (sel c"setContentTintColor:")
+           [(ptr i8)]
+           (theme/color-of c"text"))
+      0)
+    (let [children (msg (ptr i8) view (sel c"subviews") [])]
+      (for [i 0 (store/count children)] (theme-views! (store/at children i) prior))))
+  (do))
+
+(defn apply-theme! [] (-> void)
+  (let [s (state)
+        prior (theme/push-text-style!)
+        dark (u/equal? (store/get (theme/current) c"appearance") (ns c"dark"))]
+    (msg i64
+         (.window s)
+         (sel c"setAppearance:")
+         [(ptr i8)]
+         (msg (ptr i8)
+              (class c"NSAppearance")
+              (sel c"appearanceNamed:")
+              [(ptr i8)]
+              (ns (if dark c"NSAppearanceNameDarkAqua" c"NSAppearanceNameAqua"))))
+    (theme/background! (.root s) c"toolbar")
+    (theme/background! (.sidebar s) c"sidebar")
+    (theme/background! (.view (board/state)) c"canvas")
+    (theme-views! (.root s) prior)
+    (theme/foreground! (.status s) c"muted")
+    (write-terminal-theme!)
+    (let [config (g/ghostty_config_new)]
+      (g/ghostty_config_load_file config c"config/ghostty")
+      (g/ghostty_config_load_file config c"build/active-theme.ghostty")
+      (g/ghostty_config_finalize config)
+      (when (!= (p/cast i64 (load (terminal/app-cell))) 0)
+        (g/ghostty_app_update_config (load (terminal/app-cell)) config))
+      (for [i 0 (board/count)]
+        (let [v (board/at i)]
+          (theme/background! (.host v) c"surface")
+          (set! (.render-w v) -1.0)
+          (cond (= (.kind v) 0)
+                  (when (!= (p/cast i64 (.surface (.terminal v))) 0)
+                    (g/ghostty_surface_update_config (.surface (.terminal v))
+                                                     config))
+                (= (.kind v) 3)
+                  (do
+                    (panel/preserve-input! (.panel v))
+                    (panel/rebuild! (.panel v)))
+                (and (or (= (.kind v) 2) (= (.kind v) 4))
+                     (!= (p/cast i64 (.web v)) 0))
+                  (web/apply-theme! (.web v))
+                :else (do))))
+      (g/ghostty_config_free config))
+    (theme-views! (msg (ptr i8) (.settings (chrome/state)) (sel c"contentView") []) prior)
+    (chrome/apply-theme!)
+    (conversation/apply-theme!)
+    (console/apply-theme!)
+    (ext/theme!)
+    ;; Themed metrics such as the sidebar width move the canvas: lay out afresh.
+    (set! (.width s) 0.0)
+    (resize!)
+    (speech/redraw!)
+    (board/layout!)))
+
+(defn theme-rejected! [] (-> void)
+  (console/note! c"error" (ns c"theme") (u/text (theme/error)))
+  (msg i64 (.status (state)) (sel c"setToolTip:") [(ptr i8)] (theme/error))
+  (msg i64 (.status (state)) (sel c"setStringValue:") [(ptr i8)]
+       (u/append (u/append (ns c"Theme not applied: ") (u/text (theme/error))) (ns c" The last valid theme is still active.")))
+  (do))
+
+;;; The combined modification times of FILES; any edit to one changes it.
+(defn files-stamp [(files (ptr i8))] (-> f64)
+  (let [(mut total) 0.0]
+    (for [i 0 (store/count files)]
+      (let [attrs (msg (ptr i8) (runtime/files) (sel c"attributesOfItemAtPath:error:") [(ptr i8) (ptr i8)]
+                       (store/at files i) (nil))]
+        (when (!= (p/cast i64 attrs) 0)
+          (set! total (+ (load total)
+                         (msg f64 (store/get attrs c"NSFileModificationDate") (sel c"timeIntervalSince1970") [])))
+          (do))))
+    (load total)))
+
+;;; Watch every file the selected theme was built from, its bases included.
+(defn remember-theme-sources! [] (-> void)
+  (let [s (state) files (msg (ptr i8) (theme/sources) (sel c"copy") [])]
+    (release (.theme-sources s))
+    (set! (.theme-sources s) files)
+    (set! (.theme-stamp s) (files-stamp files))
+    (do)))
+
+(defn themes-directory [] (-> (ptr i8)) (runtime/join (paths/root) c"themes"))
+(defn settings-theme-tag [] (-> i64) 800000)
+
+;;; Select the installed theme after the current one, by file name.
+(defn next-theme! [] (-> void)
+  (let [catalog (ext/themes) n (store/count catalog) (mut at) -1]
+    (for [i 0 n] (when (store/flag? (store/at catalog i) c"current") (set! at i)))
+    (when (> n 0)
+      (select-theme! (store/get (store/at catalog (% (+ (load at) 1) n)) c"path")))))
+
+;;; Select the theme FILE (a name such as "glacier.json") from the themes directory.
+(defn select-theme-file! [(file (ptr i8))] (-> void)
+  (if (and (store/kind? file c"NSString")
+           (u/equal? (msg (ptr i8) file (sel c"lastPathComponent") []) file)
+           (u/equal? (msg (ptr i8) file (sel c"pathExtension") []) (ns c"json"))
+           (runtime/exists? (msg (ptr i8) (themes-directory) (sel c"stringByAppendingPathComponent:") [(ptr i8)] file)))
+    (select-theme! (msg (ptr i8) (themes-directory) (sel c"stringByAppendingPathComponent:") [(ptr i8)] file))
+    (notice! c"That theme is not in the themes folder.")))
+
+(defn select-theme! [(path (ptr i8))] (-> void)
+  (if (theme/load! path)
+      (do
+        (release (.theme-path (state)))
+        (set! (.theme-path (state)) (u/retain path))
+        (remember-theme-sources!)
+        (apply-theme!)
+        (set! (.dirty (board/state)) true))
+      (theme-rejected!)))
+
+(defn watch-theme! [] (-> void)
+  (let [s (state)
+        now (CACurrentMediaTime)]
+    (when (> (- now (.theme-check s)) 1.0)
+      (set! (.theme-check s) now)
+      ;; Themes added to or removed from the folder: offer the new set.
+      (let [listing (store/array)]
+        (store/add! listing (themes-directory))
+        (let [stamp (files-stamp listing)]
+          (when (!= stamp (.themes-stamp s))
+            (set! (.themes-stamp s) stamp) (ext/theme!) (do))))
+      (when (!= (files-stamp (.theme-sources s)) (.theme-stamp s))
+        (let [ok (theme/load! (.theme-path s))]
+          ;; Its "extends" may have changed, so watch what this load read.
+          (remember-theme-sources!)
+          (if ok (apply-theme!) (theme-rejected!)))))))
+
+(defn install-extension! [] (-> void)
+  (edit! 19 c"Extension folder" (ns c"~")))
+(defn install-directory! [(directory (ptr i8))] (-> (ptr i8))
+  (let [manifest (u/parse (runtime/read-text (runtime/join directory c"manifest.json")))
+        id (store/get manifest c"id") root (runtime/join (paths/root) c"extensions")]
+    (if (ext/valid-manifest? directory manifest)
+      (let [destination (runtime/join root (utf8 id))]
+        (runtime/make-dir! root)
+        (let [catalog (load (ext/catalog-cell)) (mut builtin) false (mut installed-path) destination]
+          (for [i 0 (store/count catalog)]
+            (let [entry (store/at catalog i)]
+              (when (u/equal? id (store/get entry c"id"))
+                (set! builtin (store/flag? entry c"builtin"))
+                (set! installed-path (store/get entry c"directory")))))
+          (if (load builtin) c"Bundled extensions are updated with Lith."
+            (if (ext/install-package! directory (load installed-path) id)
+              (do (reload-extensions!) (p/cast (ptr i8) 0))
+              c"Could not install extension package."))))
+      c"Invalid extension manifest or entry point.")))
+;;; Show MESSAGE at the foot of the sidebar, and DETAILS when the pointer rests on it.
+(defn explain! [(message (ptr i8)) (details (ptr i8))] (-> void)
+  (when (> (msg u64 (ns message) (sel c"length") []) (: 0 u64))
+    (console/note! c"info" (ns c"")
+                   (if (u/equal? (ns message) (ns details)) (ns message) (u/append (u/append (ns message) (ns c"\n")) (ns details)))))
+  (msg i64 (.status (state)) (sel c"setStringValue:") [(ptr i8)] (ns message))
+  (msg i64 (.status (state)) (sel c"setToolTip:") [(ptr i8)] (ns details)) (do))
+
+(defn notice! [(message (ptr i8))] (-> void) (explain! message message))
+
+(defn come-forward! [] (-> void)
+  (let [s (state)]
+    (msg i64 (.app s) (sel c"unhide:") [(ptr i8)] (nil))
+    (msg i64 (.window s) (sel c"deminiaturize:") [(ptr i8)] (nil))
+    (msg i64 (.window s) (sel c"makeKeyAndOrderFront:") [(ptr i8)] (nil))
+    (msg i64 (.window s) (sel c"orderFrontRegardless") [])
+    (msg i64 (.app s) (sel c"activateIgnoringOtherApps:") [i8] (: 1 i8))
+    (do)))
+
+(defn control-request [(request (ptr i8))] (-> (ptr i8))
+  (let [op (store/get request c"op")
+        result (store/dictionary)
+        (mut ok) true]
+    (cond (u/equal? op (ns c"list"))
+            (do
+              (store/put! result c"panes" (board/save))
+              (store/put! result c"projects" (.projects (state)))
+              (store/put! result c"workspaces" (.spaces (state)))
+              (store/put! result c"project" (store/number (p/cast f64 (.project (board/state)))))
+              (store/put! result c"workspace" (store/number (p/cast f64 (.space (state)))))
+              (store/put! result c"theme" (theme/current))
+              (let [workers (store/array)]
+                (for [i 0 (ext/count)]
+                  (let [w (ext/at i)
+                        d (store/dictionary)]
+                    (store/put! d c"id" (store/get (.manifest w) c"id"))
+                    (store/put! d c"busy" (store/flag (.busy w)))
+                    (store/put! d c"error" (u/text (.error w)))
+                    (store/add! workers d)))
+                (store/put! result c"extensions" workers))
+              (do))
+          ;; Another Lith was opened. If it is this same build, come forward for it.
+          (u/equal? op (ns c"show"))
+            (let [same (u/equal? (store/get request c"build") (instance/build-id))]
+              (when same (come-forward!))
+              (store/put! result c"shown" (store/flag same))
+              (do))
+          (u/equal? op (ns c"install"))
+            (let [error (install-directory! (u/text (store/get request c"directory")))]
+              (when (!= (p/cast i64 error) 0)
+                (store/put! result c"error" (ns error))
+                (set! ok false)))
+          (u/equal? op (ns c"ask"))
+            (let [error (ask! (u/text (store/get request c"prompt")) (store/get request c"agent") false)]
+              (when (!= (p/cast i64 error) 0)
+                (store/put! result c"error" (ns error))
+                (set! ok false)))
+          (u/equal? op (ns c"action"))
+            (let [tag (p/cast i64 (store/value request c"tag"))]
+              (if (or (and (>= tag 1) (<= tag 43)) (and (>= tag 49) (<= tag 53)) (= tag 99))
+                  (invoke! tag)
+                  (set! ok false)))
+          (u/equal? op (ns c"web"))
+            (let [url (store/get request c"url")
+                  parsed
+                    (msg (ptr i8)
+                         (class c"NSURL")
+                         (sel c"URLWithString:")
+                         [(ptr i8)]
+                         (u/text url))
+                  scheme (msg (ptr i8) parsed (sel c"scheme") [])]
+              (cond (not (has-project?))
+                  (do (store/put! result c"error" (ns c"The current workspace has no project."))
+                      (set! ok false))
+                (or (u/equal? scheme (ns c"http"))
+                      (u/equal? scheme (ns c"https")))
+                  (do
+                    (store/put! result
+                                c"id"
+                                (.id (board/add! 1 (ns c"Browser") url)))
+                    (list!))
+                :else (set! ok false)))
+          (u/equal? op (ns c"reveal"))
+            (do
+              (set! ok false)
+              (for [i 0 (board/count)]
+                (let [v (board/at i)]
+                  (when (u/equal? (.id v) (store/get request c"id"))
+                    (switch-project! (.project v))
+                    (board/reveal! v)
+                    (set! ok true)))))
+          :else (set! ok false))
+    (store/put! result c"ok" (store/flag (load ok)))
+    (when (and (not (load ok)) (= (p/cast i64 (store/get result c"error")) 0))
+      (store/put! result
+                  c"error"
+                  (ns c"Invalid request, unavailable extension, or worker busy."))
+      0)
+    result))
+
+(defn answer-control! [(connection (ptr remote/Connection)) (reply (ptr i8))] (-> void)
+  (let [encoded (u/json reply)
+        out (utf8 encoded)]
+    (remote/answer! (.control (state)) connection
+                    (slice::new (p/cast (ptr u8) out) (p/cast i64 (strlen out))))
+    (release encoded)))
+
+;;; The `lith pipe` and `lith invoke` requests waiting for an extension's reply, by token.
+(defn pipes-cell [] (-> (ptr (ptr i8))) (p/alloc-static (ptr i8)))
+(defn pipes [] (-> (ptr i8))
+  (when (= (p/cast i64 (load (pipes-cell))) 0) (set! (pipes-cell) (new c"NSMutableDictionary")))
+  (load (pipes-cell)))
+
+(defn pipe-failure [(message (ptr i8)) (retry bool)] (-> (ptr i8))
+  (let [reply (store/dictionary)]
+    (store/put! reply c"ok" (store/flag false))
+    (store/put! reply c"error" message)
+    (when retry (store/put! reply c"retry" (store/flag true)) (do))
+    reply))
+
+(defn answer-pipe! [(token (ptr i8)) (reply (ptr i8))] (-> void)
+  (let [entry (u/retain (store/get (pipes) (utf8 token)))]
+    (when (!= (p/cast i64 entry) 0)
+      (msg i64 (pipes) (sel c"removeObjectForKey:") [(ptr i8)] token)
+      (store/put! reply c"project" (store/get entry c"project"))
+      (answer-control! (p/cast (ptr remote/Connection) (p/cast i64 (store/value entry c"connection"))) reply))
+    (release entry)))
+
+(defn pipe-replied! [(event (ptr i8))] (-> void)
+  (let [reply (store/dictionary)]
+    (store/put! reply c"ok" (store/flag (store/flag? event c"ok")))
+    (if (store/flag? event c"ok")
+        (store/put! reply c"value" (store/get event c"value"))
+        (store/put! reply c"error" (store/get event c"error")))
+    (answer-pipe! (store/get event c"id") reply)))
+
+;;; The extensions were replaced, along with any replies on their way: have every waiting
+;;; client send its text again.
+(defn retry-pipes! [] (-> void)
+  (let [tokens (msg (ptr i8) (pipes) (sel c"allKeys") [])]
+    (for [i 0 (store/count tokens)]
+      (answer-pipe! (store/at tokens i) (pipe-failure (ns c"Lith is reloading its extensions.") true)))))
+
+;;; The project REQUEST names by id or name, the current one if it names none, or -1.
+(defn pipe-project [(request (ptr i8))] (-> i64)
+  (let [wanted (store/get request c"project")
+        all (.projects (state))
+        (mut found) (projects/index-of all wanted)]
+    (if (not (store/kind? wanted c"NSString"))
+        (.project (board/state))
+        (do
+          (for [i 0 (store/count all)]
+            (when (and (< (load found) 0) (u/equal? (store/get (store/at all i) c"name") wanted))
+              (set! found i)))
+          (load found)))))
+
+;;; Run an extension's command for CONNECTION. Nil means it is answered with the command's own
+;;; result or error. Otherwise the result is the failure to answer with.
+(defn invoke-request! [(connection (ptr remote/Connection)) (request (ptr i8))] (-> (ptr i8))
+  (extension-context!)
+  (let [id (u/text (store/get request c"extension"))
+        worker (ext/index-of id)
+        project (.project (board/state))]
+    (cond (< worker 0)
+            (pipe-failure (u/append id (ns c" is not installed, or is disabled.")) false)
+          (not (ext/running? worker))
+            (pipe-failure (u/append (u/append id (ns c" has stopped. ")) (u/text (.error (ext/at worker)))) false)
+          :else
+            (let [entry (store/dictionary) token (sessions/identifier)]
+              (store/put! entry c"project" (if (has-project?) (project-id project) (ns c"")))
+              (store/put! entry c"connection" (store/number (p/cast f64 (p/cast i64 connection))))
+              (if (ext/command-from! worker (u/text (store/get request c"command")) (store/get request c"argument")
+                                     (ext/control-pane) token
+                                     (if (has-project?) (current-directory) (nil)) project
+                                     (if (has-project?) (project-id project) (nil)))
+                  (do (store/put! (pipes) (utf8 token) entry) (nil))
+                  (pipe-failure (u/append id (ns c" is too busy.")) true))))))
+
+;;; Hand piped text to its extension. Nil means CONNECTION is answered when the extension
+;;; replies, which is what makes a fast source wait for a slow extension. Otherwise the
+;;; result is the failure to answer with.
+(defn pipe-request! [(connection (ptr remote/Connection)) (request (ptr i8))] (-> (ptr i8))
+  (let [id (u/text (store/get request c"extension"))
+        worker (ext/index-of id)
+        project (pipe-project request)]
+    (cond (< worker 0)
+            (pipe-failure (u/append id (ns c" is not installed, or is disabled.")) false)
+          (not (store/kind? (store/get (.manifest (ext/at worker)) c"pipe") c"NSString"))
+            (pipe-failure (u/append id (ns c" does not accept piped data.")) false)
+          (< project 0)
+            (pipe-failure (if (store/kind? (store/get request c"project") c"NSString")
+                              (u/append (ns c"There is no project ") (store/get request c"project"))
+                              (ns c"The current workspace has no project.")) false)
+          (not (ext/running? worker))
+            (pipe-failure (u/append id (ns c" has stopped. Reload extensions in Lith to restart it.")) false)
+          :else
+            (let [input (store/dictionary)
+                  entry (store/dictionary)
+                  token (sessions/identifier)
+                  keys [c"stream" c"sequence" c"args" c"text" c"end"]]
+              (for [i 0 5]
+                (when (!= (p/cast i64 (store/get request (get keys i))) 0)
+                  (store/put! input (get keys i) (store/get request (get keys i))) (do)))
+              (store/put! entry c"project" (project-id project))
+              (store/put! entry c"connection" (store/number (p/cast f64 (p/cast i64 connection))))
+              (if (ext/pipe! worker input token
+                             (store/get (store/at (.projects (state)) project) c"directory")
+                             project (project-id project))
+                  (do (store/put! (pipes) (utf8 token) entry) (nil))
+                  (pipe-failure (u/append id (ns c" is too busy.")) true))))))
+
+(defn control-poll! [] (-> void)
+  (let [server (.control (state))]
+    (when (!= (p/cast i64 server) 0)
+      (remote/pump! server (CACurrentMediaTime))
+      (let [(mut connection) (remote/take-request! server)]
+        (while (!= (p/cast i64 (load connection)) 0)
+          (let [bytes (remote/request (load connection))
+                text
+                  (msg (ptr i8)
+                       (msg (ptr i8) (class c"NSString") (sel c"alloc") [])
+                       (sel c"initWithBytes:length:encoding:")
+                       [(ptr u8) u64 u64]
+                       (data bytes)
+                       (p/cast u64 (len bytes))
+                       4)
+                request (u/parse text)
+                op (store/get request c"op")
+                reply (cond (u/equal? op (ns c"pipe")) (pipe-request! (load connection) request)
+                            (u/equal? op (ns c"invoke")) (invoke-request! (load connection) request)
+                            :else (control-request request))]
+            (when (!= (p/cast i64 reply) 0) (answer-control! (load connection) reply))
+            (release text))
+          (set! connection (remote/take-request! server)))))))
+
+(defn palette-entry! [(title (ptr i8)) (tag i64)] (-> void)
+  (let [d (store/dictionary)]
+    (store/put! d c"title" title)
+    (store/put! d c"shortcut" (ns (cond (= tag 1) c"⌘T" (= tag 2) c"⌘L" (= tag 5) c"⌘⇧0" (= tag 13) c"⌘O" (= tag 28) c"⌘," (= tag 47) c"⌘⇧N" (= tag 49) c"⌘⇧]" (= tag 50) c"⌘⇧[" (= tag 27) c"⌃⌘S" (= tag 59) c"⌘⇧T" (= tag 61) c"⌘⇧K" (= tag 63) c"⌃`" :else c"")))
+    (store/put! d c"tag" (store/number (p/cast f64 tag)))
+    (store/add! (.palette-entries (state)) d)
+    (do)))
+
+(defn palette! [(panes-only bool)] (-> void)
+  (let [s (state)]
+    (release (.palette-entries s))
+    (set! (.palette-entries s) (new c"NSMutableArray"))
+    (when (not panes-only)
+      (palette-entry! (ns c"Show Keyboard Shortcuts Pane") 46)
+      (palette-entry! (ns (if (speech/listening?) c"Dictation: Stop" c"Dictation: Start")) 59)
+      (palette-entry! (ns c"Preferences: Add an agent") 62)
+      (palette-entry! (ns (if (console/open?) c"Console: Hide" c"Console: Show messages and extension output")) 63)
+      (for [k 0 (conversation/count)]
+        (let [i (- (conversation/count) 1 k) d (store/dictionary)]
+          (store/put! d c"title" (u/append (ns c"Conversation: ") (conversation/entry-title i)))
+          (store/put! d c"shortcut" (conversation/state-word i))
+          (store/put! d c"tag" (store/number (p/cast f64 (+ 70000 i))))
+          (store/add! (.palette-entries s) d)
+          (do)))
+      (let [names
+              [c"New terminal"
+               c"Open web page"
+               c"Overview"
+               c"Focus pane"
+               c"Arrange panes"
+               c"Pan tool"
+               c"Undo layout"
+               c"Project: New…"
+               c"Next theme"
+               c"Load theme"
+               c"Install extension"
+               c"Reload extensions"]
+            tags [1 2 4 8 9 11 12 13 17 18 19 16]]
+        (for [i 0 12] (palette-entry! (ns (get names i)) (get tags i))))
+      (let [names [c"Pane: Rename" c"Pane: Close" c"Pane: Move to group" c"Canvas: Redo layout" c"Canvas: Toggle sidebar" c"Preferences: Settings" c"Theme: Native Light" c"Theme: Native Dark" c"Web: Find in page"]
+            tags [24 10 22 20 27 28 30 31 21]]
+        (for [i 0 9] (palette-entry! (ns (get names i)) (get tags i))))
+      (palette-entry! (ns c"Pane: Refresh") 58)
+      (palette-entry! (ns c"Theme: Light Table") 35)
+      (let [names [c"Project: Rename" c"Project: Hide from workspace" c"Project: Remove…"
+                   c"Workspace: New" c"Workspace: Rename" c"Workspace: Next" c"Workspace: Previous"
+                   c"Workspace: Delete" c"Workspace: Toggle hidden projects"]
+            tags [44 52 54 47 48 49 50 51 53]]
+        (for [i 0 9] (palette-entry! (ns (get names i)) (get tags i))))
+      (for [i 0 (store/count (.projects s))]
+        (palette-entry! (u/append (ns c"Project: Open ") (u/text (store/get (store/at (.projects s) i) c"name")))
+                        (+ (chrome/project-tag) i)))
+      (for [i 0 (store/count (.spaces s))]
+        (palette-entry! (u/append (ns c"Workspace: Switch to ") (u/text (store/get (store/at (.spaces s) i) c"name")))
+                        (+ (chrome/space-tag) i)))
+      (let [names [c"Canvas: Zoom in" c"Canvas: Zoom out" c"Canvas: Actual size" c"Canvas: Select tool" c"Canvas: Pan tool" c"Theme: Basalt" c"Theme: Linen" c"Theme: Midnight" c"Canvas: Show group"]
+            tags [6 7 5 40 41 32 33 34 23]]
+        (for [i 0 9] (palette-entry! (ns (get names i)) (get tags i))))
+      (let [catalog (load (ext/catalog-cell))]
+        (for [i 0 (store/count catalog)]
+          (let [entry (store/at catalog i)]
+            (palette-entry! (u/append (ns (if (store/flag? entry c"disabled") c"Extensions: Enable " c"Extensions: Disable "))
+                                     (store/get entry c"id")) (+ 50000 i))
+            (when (not (store/flag? entry c"builtin"))
+              (palette-entry! (u/append (ns c"Extensions: Move to Trash ") (store/get entry c"id")) (+ 60000 i))))))
+      (for [i 0 (ext/count)]
+        (for [j 0 (min 100 (store/count (.commands (ext/at i))))]
+          (palette-entry! (u/text (store/get (store/at (.commands (ext/at i)) j)
+                                             c"title"))
+                          (+ 2000 (* i 100) j)))))
+    (for [i 0 (board/count)]
+      (let [v (board/at i)]
+        (palette-entry! (u/append (u/append (.title v) (ns c" — "))
+                                  (if (or (= (.kind v) 0) (= (.kind v) 1))
+                                      (.target v)
+                                      (store/get (store/at (.projects s)
+                                                           (.project v))
+                                                 c"name")))
+                        (+ 1000 i))))
+    (when (not panes-only) (agents/refresh!))
+    (palette/open! (.window s) (.palette-entries s) (if panes-only (nil) (askable)) panes-only)))
+
+;;; ---- dictation and agents ----------------------------------------------------------------
+
+;;; ⌘⇧T, which works on dictation itself, so never waits for words.
+(defn dictation-key? [(event (ptr i8))] (-> bool)
+  (and (= (msg i64 event (sel c"type") []) 10)
+       (= (& (msg u64 event (sel c"modifierFlags") []) 1966080) 1179648)
+       (u/equal? (msg (ptr i8) (msg (ptr i8) event (sel c"charactersIgnoringModifiers") []) (sel c"lowercaseString") []) (ns c"t"))))
+
+(defn palette-event? [(event (ptr i8))] (-> bool)
+  (and (palette/open?)
+       (= (p/cast i64 (msg (ptr i8) event (sel c"window") [])) (p/cast i64 (.window (palette/state))))))
+
+;;; Start or stop dictation. With nothing to type into, what is said goes to the palette.
+(defn dictate! [] (-> void)
+  (when (and (not (speech/active?)) (not (speech/somewhere-to-type?)))
+    (set! (.palette-for-speech (state)) true))
+  (speech/toggle!))
+
+;;; Open the palette already listening.
+(defn talk! [] (-> void)
+  (when (not (palette/open?)) (palette! false))
+  (when (not (speech/listening?))
+    (set! (.palette-for-speech (state)) true)
+    (speech/toggle!)))
+
+;;; Who the palette offers what is typed to. Until that is known, whoever it turns out to be.
+(defn askable [] (-> (ptr i8))
+  (if (agents/known?)
+      (agents/available)
+      (let [unknown (store/dictionary) all (store/array)]
+        (store/put! unknown c"name" (ns c"an agent"))
+        (store/add! all unknown)
+        all)))
+
+;;; Have an agent do what PROMPT says, in the current project's folder, and show the
+;;; conversation. It is the agent with id AGENT, or if that is nil the one to use. KEY says
+;;; whether the person is to type there next. The reason it couldn't, or null.
+(defn ask! [(prompt (ptr i8)) (agent (ptr i8)) (key bool)] (-> (ptr i8))
+  ;; An agent just added to agents.json is asked once Lith has found it.
+  (agents/notice-settings!)
+  (let [chosen (agents/pick agent)]
+    (cond (= (msg u64 prompt (sel c"length") []) (: 0 u64)) c"There is nothing to ask."
+          (or (not (agents/known?)) (agents/searching?))
+            (let [waiting (store/dictionary)]
+              (store/put! waiting c"prompt" prompt)
+              (store/put! waiting c"key" (store/flag key))
+              (when (store/kind? agent c"NSString") (store/put! waiting c"agent" agent) (do))
+              (store/add! (.asks (state)) waiting)
+              (notice! c"Looking for your agents…")
+              (p/cast (ptr i8) 0))
+          (= (p/cast i64 chosen) 0)
+            (if (store/kind? agent c"NSString")
+                c"That agent isn't installed, or isn't in agents.json."
+                c"No agent found. Install Claude Code or Codex, or add yours in Settings.")
+          :else
+            (conversation/start! chosen prompt
+                                 (if (has-project?) (current-directory)
+                                     (msg (ptr i8) (ns c"~") (sel c"stringByExpandingTildeInPath") []))
+                                 key))))
+
+;;; Lith has found out which agents there are: offer them, and ask what was waiting.
+(defn agents-found! [] (-> void)
+  (when (agents/pump!)
+    (let [s (state) waiting (msg (ptr i8) (.asks s) (sel c"copy") []) problem (agents/problem)]
+      (when (!= (p/cast i64 problem) 0) (notice! problem))
+      (msg i64 (.asks s) (sel c"removeAllObjects") [])
+      (for [i 0 (store/count waiting)]
+        (let [error (ask! (store/get (store/at waiting i) c"prompt") (store/get (store/at waiting i) c"agent")
+                          (store/flag? (store/at waiting i) c"key"))]
+          (notice! (if (= (p/cast i64 error) 0) c"" error))))
+      (release waiting)
+      (when (and (palette/open?) (not (.panes (palette/state)))) (palette/agents! (agents/available)) (palette/filter!))
+      (when (!= (p/cast i64 (.agent-picker s)) 0) (list-agents!)))))
+
+;;; Settings' tag for the most used agent. The tags after it are the agents it lists.
+(defn agent-tag [] (-> i64) 900000)
+
+(defn choose-agent! [(id (ptr i8))] (-> void)
+  (when (not (agents/choose! id)) (notice! c"Couldn't save that. Check agents.json."))
+  (when (!= (p/cast i64 (.agent-picker (state))) 0) (list-agents!)))
+
+(defn edit-agents! [] (-> void)
+  (let [file (msg (ptr i8) (class c"NSURL") (sel c"fileURLWithPath:") [(ptr i8)] (agents/settings-file!))]
+    (msg i8 (msg (ptr i8) (class c"NSWorkspace") (sel c"sharedWorkspace") []) (sel c"openURL:") [(ptr i8)] file)
+    (do)))
+
+(defn list-agents! [] (-> void)
+  (let [s (state) all (u/retain (agents/available)) menu (msg (ptr i8) (.agent-picker s) (sel c"menu") [])
+        chosen (agents/chosen)
+        automatic (agents/most-used)]
+    (release (.settings-agents s)) (set! (.settings-agents s) all)
+    (msg i64 menu (sel c"removeAllItems") [])
+    (menu-item! menu
+                (utf8 (cond (not (agents/known?)) (ns c"Looking for your agents…")
+                            (= (p/cast i64 automatic) 0) (ns c"None found")
+                            :else (u/append (u/append (ns c"The one you use most (") (store/get automatic c"name")) (ns c")"))))
+                c"" (agent-tag))
+    (for [i 0 (store/count all)]
+      (menu-item! menu (utf8 (store/get (store/at all i) c"name")) c"" (+ (agent-tag) 1 i))
+      (when (u/equal? (store/get (store/at all i) c"id") chosen)
+        (msg i64 (.agent-picker s) (sel c"selectItemAtIndex:") [i64] (+ i 1)) (do)))))
+
+(defn find-web! [] (-> void)
+  (when (!= (p/cast i64 (.focused (board/state))) 0) (edit! 21 c"Find in web pane" (ns c""))))
+
+(defn command-menu! [(kind i64)] (-> void)
+  (let [menu (new c"NSMenu")]
+    (cond (= kind 0)
+      (do (menu-item! menu c"Terminal" c"" 1) (menu-item! menu c"Web page…" c"" 2)
+          (menu-item! menu c"Extension commands…" c"" 15))
+      (= kind 1) (do (menu-item! menu c"Fit all panes" c"" 4) (menu-item! menu c"Arrange panes" c"" 9) (menu-item! menu c"Find pane…" c"" 14) (menu-item! menu c"Undo layout" c"" 12) (menu-item! menu c"Redo layout" c"" 20))
+      (= kind 4) (do
+        (menu-item! menu (if (.pinned (.focused (board/state))) c"Unpin widget" c"Pin as background widget") c"" 43)
+        (when (board/refreshable? (.focused (board/state))) (menu-item! menu c"Refresh" c"" 58))
+        (menu-item! menu c"Rename…" c"" 24)
+        (menu-item! menu c"Close pane" c"" 10))
+      (= kind 2) (do (when (board/refreshable? (.focused (board/state))) (menu-item! menu c"Refresh" c"" 58))
+        (menu-item! menu c"Focus pane" c"" 8) (menu-item! menu c"Rename…" c"" 24) (menu-item! menu c"Move to group…" c"" 22) (menu-item! menu c"Close pane" c"" 10))
+      :else (do (menu-item! menu c"Actual size (100%)" c"" 5) (menu-item! menu c"Fit all panes" c"" 4)))
+    (chrome/popup! menu) (release menu)))
+
+(defn popup! [(parent (ptr i8)) (r Rect)] (-> (ptr i8))
+  (let [picker (msg (ptr i8) (msg (ptr i8) (class c"NSPopUpButton") (sel c"alloc") []) (sel c"initWithFrame:pullsDown:") [Rect i8] r (: 0 i8))
+        menu (new c"NSMenu")]
+    (msg i64 picker (sel c"setMenu:") [(ptr i8)] menu)
+    (msg i64 parent (sel c"addSubview:") [(ptr i8)] picker)
+    (release menu)
+    picker))
+
+(defn settings! [] (-> void)
+  (let [s (chrome/state)]
+    (when (= (p/cast i64 (.settings s)) 0)
+      (let [window (msg (ptr i8) (msg (ptr i8) (class c"NSWindow") (sel c"alloc") [])
+                        (sel c"initWithContentRect:styleMask:backing:defer:") [Rect u64 u64 i8] (rect 300.0 300.0 480.0 340.0) 3 2 (: 0 i8))
+            root (msg (ptr i8) window (sel c"contentView") [])
+            picker (popup! root (rect 150.0 275.0 300.0 30.0))]
+        (set! (.settings s) window) (set! (.theme-picker s) picker)
+        (set! (.agent-picker (state)) (popup! root (rect 150.0 145.0 300.0 30.0)))
+        (msg i64 window (sel c"setReleasedWhenClosed:") [i8] (: 0 i8))
+        (msg i64 window (sel c"setTitle:") [(ptr i8)] (ns c"Settings"))
+        (label root c"Appearance" (rect 30.0 278.0 110.0 24.0) 13.0 false)
+        (u/button root c"Load custom theme…" (rect 150.0 238.0 300.0 30.0) (.target (state)) c"action:" 18)
+        (label root c"Theme files reload when edited." (rect 152.0 210.0 300.0 20.0) 12.0 true)
+        (label root c"Agent" (rect 30.0 148.0 110.0 24.0) 13.0 false)
+        (u/button root c"Add an agent…" (rect 150.0 108.0 300.0 30.0) (.target (state)) c"action:" 62)
+        (label root c"Type or say what you want in the command palette" (rect 152.0 80.0 310.0 20.0) 12.0 true)
+        (label root c"(⌘K, or ⌘⇧K to speak) and it goes to this agent." (rect 152.0 62.0 310.0 20.0) 12.0 true)
+        (do)))
+    (list-agents!)
+    ;; List every installed theme, as it is now.
+    (let [app (state) catalog (u/retain (ext/themes)) menu (msg (ptr i8) (.theme-picker s) (sel c"menu") [])]
+      (release (.settings-themes app)) (set! (.settings-themes app) catalog)
+      (msg i64 menu (sel c"removeAllItems") [])
+      (for [i 0 (store/count catalog)]
+        (let [entry (store/at catalog i)]
+          (menu-item! menu (utf8 (store/get entry c"id")) c"" (+ (settings-theme-tag) i))
+          (when (store/flag? entry c"current")
+            (msg i64 (.theme-picker s) (sel c"selectItemAtIndex:") [i64] i) (do)))))
+    (theme-views! (msg (ptr i8) (.settings s) (sel c"contentView") []) (ui-scale))
+    (msg i64 (.settings s) (sel c"setAppearance:") [(ptr i8)] (msg (ptr i8) (.window (state)) (sel c"appearance") []))
+    (msg i64 (.settings s) (sel c"makeKeyAndOrderFront:") [(ptr i8)] (nil)) (do)))
+
+(defn edit-dismiss! [] (-> void)
+  (msg i64 (.editor (state)) (sel c"setHidden:") [i8] (: 1 i8))
+  (set! (.editor-action (state)) 0)
+  (msg i8 (.window (state)) (sel c"makeFirstResponder:") [(ptr i8)] (.view (board/state))) (do))
+(defn edit-command [(self (ptr i8)) (cmd (ptr i8)) (control (ptr i8)) (editor (ptr i8)) (selector (ptr i8))] (-> i8)
+  (let [renaming (= (p/cast i64 control) (p/cast i64 (.rename-field (state))))]
+    (cond (= (p/cast i64 selector) (p/cast i64 (sel c"insertNewline:")))
+      (do (if renaming (rename-finish! true) (edit-apply!)) (: 1 i8))
+      (= (p/cast i64 selector) (p/cast i64 (sel c"cancelOperation:")))
+      (do (if renaming (rename-finish! false) (edit-dismiss!)) (: 1 i8)) :else (: 0 i8))))
+(defn edit! [(tag i64) (title (ptr i8)) (value (ptr i8))] (-> void)
+  (let [s (state)]
+    (when (= (p/cast i64 (.editor s)) 0)
+      (set! (.editor s) (view (.root s) (rect 0.0 0.0 0.0 52.0)))
+      (place-editor!)
+      (set! (.editor-label s) (label (.editor s) c"" (rect 14.0 16.0 160.0 22.0) 12.0 false))
+      (set! (.editor-input s) (new c"NSComboBox"))
+      (frame! (.editor-input s) (rect 180.0 12.0 350.0 28.0))
+      (msg i64 (.editor-input s) (sel c"setDelegate:") [(ptr i8)] (.target s))
+      (msg i64 (.editor s) (sel c"addSubview:") [(ptr i8)] (.editor-input s))
+      (u/button (.editor s) c"Apply" (rect 535.0 12.0 65.0 28.0) (.target s) c"action:" 89)
+      (u/button (.editor s) c"Cancel" (rect 605.0 12.0 70.0 28.0) (.target s) c"action:" 88) (do))
+    (release (.editor-project s))
+    (set! (.editor-project s) (if (has-project?) (u/retain (store/at (.projects s) (.project (board/state)))) (nil)))
+    (release (.editor-pane s))
+    (set! (.editor-pane s) (if (= (p/cast i64 (.focused (board/state))) 0) (nil) (u/retain (.id (.focused (board/state))))))
+    (set! (.editor-action s) tag)
+    (theme/background! (.editor s) c"toolbar") (theme-views! (.editor s) (ui-scale))
+    (msg i64 (.editor-label s) (sel c"setStringValue:") [(ptr i8)] (ns title))
+    (msg i64 (.editor-input s) (sel c"removeAllItems") [])
+    (when (or (= tag 22) (= tag 23))
+      (let [groups (board/group-names)]
+        (for [i 0 (store/count groups)]
+          (msg i64 (.editor-input s) (sel c"addItemWithObjectValue:") [(ptr i8)] (store/at groups i)))))
+    (msg i64 (.editor-input s) (sel c"setStringValue:") [(ptr i8)] value)
+    (msg i64 (.editor s) (sel c"setHidden:") [i8] (: 0 i8))
+    (msg i64 (.window s) (sel c"makeKeyAndOrderFront:") [(ptr i8)] (nil))
+    (msg i8 (.window s) (sel c"makeFirstResponder:") [(ptr i8)] (.editor-input s))
+    (msg i64 (.editor-input s) (sel c"selectText:") [(ptr i8)] (nil)) (do)))
+(defn edit-apply-valid! [] (-> void)
+  (let [s (state) tag (.editor-action s) text (u/retain (msg (ptr i8) (.editor-input s) (sel c"stringValue") []))
+        (mut pane) (p/cast (ptr board/Pane) 0)]
+    (for [i 0 (board/count)]
+      (when (u/equal? (.id (board/at i)) (.editor-pane s)) (set! pane (board/at i))))
+    (cond      (= tag 90) (let [error (install-directory! (msg (ptr i8) text (sel c"stringByExpandingTildeInPath") []))]
+                   (notice! (if (= (p/cast i64 error) 0) c"Extension package installed." error)))
+      (= tag 19) (do)
+      (= tag 2) (do (board/add! 1 (ns c"Browser") text) (list!))
+      (= tag 18) (select-theme! (msg (ptr i8) text (sel c"stringByExpandingTildeInPath") []))
+      (and (= tag 44) (!= (p/cast i64 (.editor-project s)) 0)) (do (store/put! (.editor-project s) c"name" text) (list!))
+      (= tag 23) (board/fit-group! text)
+      (and (!= (p/cast i64 (load pane)) 0) (= tag 22)) (do (board/checkpoint!) (board/set-group! (load pane) text) (board/layout!) (list!))
+      (and (!= (p/cast i64 (load pane)) 0) (= tag 24))
+        (do (release (.title (load pane))) (set! (.title (load pane)) (u/retain text)) (board/set-group! (load pane) (.group (load pane)))
+          (msg i64 (.close (load pane)) (sel c"setAccessibilityLabel:") [(ptr i8)] (u/append (ns c"Close ") text)) (list!))
+      (and (!= (p/cast i64 (load pane)) 0) (= tag 21))
+        (when (!= (p/cast i64 (.web (load pane))) 0) (web/find! (.web (load pane)) text) (do)) :else (do))
+    (set! (.dirty (board/state)) true) (edit-dismiss!)
+    (when (= tag 19)
+      (let [dir (msg (ptr i8) text (sel c"stringByExpandingTildeInPath") [])
+            manifest (u/parse (runtime/read-text (runtime/join dir c"manifest.json"))) ]
+        (if (ext/valid-manifest? dir manifest)
+          (do
+            (msg i64 (.status s) (sel c"setStringValue:") [(ptr i8)]
+              (u/append (ns c"Requested extension capabilities: ") (msg (ptr i8) (store/get manifest c"capabilities") (sel c"componentsJoinedByString:") [(ptr i8)] (ns c", "))))
+            (edit! 90 c"Install extension" dir))
+          c"Invalid extension manifest or entry point.")))
+    (release text)))
+
+;;; AppKit's resize zone reaches a few points into the content (most at the rounded
+;;; corners). There the window frame, not our content, wins the hit test; such a
+;;; mouse-down belongs to the window so it can resize, not to the canvas.
+(defn window-frame-event? [(event (ptr i8))] (-> bool)
+  (and (= (msg i64 event (sel c"type") []) 1)
+       (let [root (.root (state))
+             hit (msg (ptr i8) (msg (ptr i8) root (sel c"superview") []) (sel c"hitTest:") [Point]
+                      (msg Point event (sel c"locationInWindow") []))]
+         (or (= (p/cast i64 hit) 0)
+             (= (msg i8 hit (sel c"isDescendantOf:") [(ptr i8)] root) (: 0 i8))))))
+
+(defn editor-event? [(event (ptr i8))] (-> bool)
+  (or (and (!= (p/cast i64 (.rename-field (state))) 0)
+        (or (= (msg i64 event (sel c"type") []) 10)
+          (let [field (.rename-field (state)) pt (msg Point field (sel c"convertPoint:fromView:") [Point (ptr i8)] (msg Point event (sel c"locationInWindow") []) (nil)) r (msg Rect field (sel c"bounds") [])]
+            (and (>= (.x pt) 0.0) (< (.x pt) (.w r)) (>= (.y pt) 0.0) (< (.y pt) (.h r))))))
+      (and (!= (.editor-action (state)) 0)
+    (or (= (msg i64 event (sel c"type") []) 10)
+        (let [pt (msg Point (.editor (state)) (sel c"convertPoint:fromView:") [Point (ptr i8)]
+                       (msg Point event (sel c"locationInWindow") []) (nil))
+              bounds (msg Rect (.editor (state)) (sel c"bounds") [])]
+          (and (>= (.x pt) 0.0) (< (.x pt) (.w bounds)) (>= (.y pt) 0.0) (< (.y pt) (.h bounds))))))))
+
+(defn window-resized [(self (ptr i8)) (cmd (ptr i8)) (notification (ptr i8))] (-> void)
+  (when (!= (p/cast i64 (.view (board/state))) 0) (resize!)))
+
+(defn edit-apply! [] (-> void)
+  (let [s (state) tag (.editor-action s)
+        text (msg (ptr i8) (.editor-input s) (sel c"stringValue") [])
+        trimmed (msg (ptr i8) text (sel c"stringByTrimmingCharactersInSet:") [(ptr i8)]
+          (msg (ptr i8) (class c"NSCharacterSet") (sel c"whitespaceAndNewlineCharacterSet") []))]
+    (if (and (or (= tag 24) (= tag 44)) (= (msg u64 trimmed (sel c"length") []) 0))
+      (notice! c"Enter a name; Escape cancels renaming.")
+      (edit-apply-valid!))))
+(defn row-field [(row i64)] (-> (ptr i8))
+  (let [outline (.outline (chrome/state))]
+    (msg i64 outline (sel c"scrollRowToVisible:") [i64] row)
+    (msg (ptr i8) (msg (ptr i8) outline (sel c"viewAtColumn:row:makeIfNecessary:") [i64 i64 i8] 0 row (: 1 i8)) (sel c"textField") [])))
+(defn rename-row [(self (ptr i8)) (cmd (ptr i8)) (outline (ptr i8))] (-> void)
+  (let [row (msg i64 outline (sel c"clickedRow") [])]
+    (when (>= row 0)
+      (rename-project! (- (p/cast i64 (store/value (msg (ptr i8) outline (sel c"itemAtRow:") [i64] row) c"tag"))
+                          (chrome/project-tag))))))
+;;; Edit the project's name in its sidebar row, showing the row if this workspace hides it.
+(defn rename-project! [(index i64)] (-> void)
+  (when (and (>= index 0) (< index (store/count (.projects (state)))))
+    (let [outline (.outline (chrome/state))
+          tag (p/cast f64 (+ (chrome/project-tag) index))
+          (mut found) -1]
+      (for [row 0 (msg i64 outline (sel c"numberOfRows") [])]
+        (when (= (store/value (msg (ptr i8) outline (sel c"itemAtRow:") [i64] row) c"tag") tag) (set! found row)))
+      (when (< (load found) 0)
+        (set! (.show-hidden (state)) true) (list!)
+        (for [row 0 (msg i64 outline (sel c"numberOfRows") [])]
+          (when (= (store/value (msg (ptr i8) outline (sel c"itemAtRow:") [i64] row) c"tag") tag) (set! found row))))
+      (when (>= (load found) 0)
+        (rename-start! (row-field (load found)) (nil) (store/at (.projects (state)) index))))))
+(defn rename-space! [] (-> void)
+  (rename-start! (chrome/space-field) (nil) (current-space)))
+(defn rename-pane! [(v (ptr board/Pane))] (-> void)
+  (if (.pinned v)
+    (edit! 24 c"Rename pane" (.title v))
+    (rename-start! (.heading v) (.id v) (nil))))
+(defn rename-start! [(field (ptr i8)) (id (ptr i8)) (space (ptr i8))] (-> void)
+  (when (!= (p/cast i64 field) 0)
+    (rename-finish! false)
+    (let [s (state)]
+      (set! (.rename-starting s) true)
+      (set! (.rename-field s) (u/retain field))
+      (set! (.rename-original s) (u/retain (msg (ptr i8) field (sel c"stringValue") [])))
+      (set! (.rename-id s) (u/retain id)) (set! (.rename-space s) (u/retain space))
+      (msg i64 field (sel c"setSelectable:") [i8] (: 1 i8))
+      (msg i64 field (sel c"setEditable:") [i8] (: 1 i8))
+      (msg i64 field (sel c"setDelegate:") [(ptr i8)] (.target s))
+      (msg i64 (.window s) (sel c"makeKeyAndOrderFront:") [(ptr i8)] (nil))
+      (msg i64 field (sel c"selectText:") [(ptr i8)] (nil))
+      (set! (.rename-starting s) false) (do))))
+(defn rename-finish! [(save bool)] (-> void)
+  (let [s (state) field (.rename-field s)]
+    (when (!= (p/cast i64 field) 0)
+      (let [text (u/retain (msg (ptr i8) field (sel c"stringValue") []))
+            trimmed (msg (ptr i8) text (sel c"stringByTrimmingCharactersInSet:") [(ptr i8)] (msg (ptr i8) (class c"NSCharacterSet") (sel c"whitespaceAndNewlineCharacterSet") []))
+            commit (and save (> (msg u64 trimmed (sel c"length") []) 0))]
+        (set! (.rename-field s) (nil))
+        (msg i64 field (sel c"setDelegate:") [(ptr i8)] (nil))
+        (msg i8 field (sel c"abortEditing") [])
+        (msg i64 field (sel c"setStringValue:") [(ptr i8)] (if commit text (.rename-original s)))
+        (msg i64 field (sel c"setEditable:") [i8] (: 0 i8))
+        (msg i64 field (sel c"setSelectable:") [i8] (: 0 i8))
+        (when commit
+          (when (!= (p/cast i64 (.rename-space s)) 0) (store/put! (.rename-space s) c"name" text) (do))
+          (for [i 0 (board/count)]
+            (let [v (board/at i)]
+              (when (u/equal? (.id v) (.rename-id s))
+                (release (.title v)) (set! (.title v) (u/retain text))
+                (board/set-group! v (.group v))
+                (msg i64 (.close v) (sel c"setAccessibilityLabel:") [(ptr i8)] (u/append (ns c"Close ") text)) (do))))
+          (set! (.dirty (board/state)) true))
+        (release text) (release field) (release (.rename-original s)) (set! (.rename-original s) (nil))
+        (release (.rename-id s)) (set! (.rename-id s) (nil)) (release (.rename-space s)) (set! (.rename-space s) (nil))
+        (when (= (p/cast i64 field) (p/cast i64 (.space-label (chrome/state)))) (chrome/space-field-done!))
+        (list!)))))
+(defn rename-ended [(self (ptr i8)) (cmd (ptr i8)) (notification (ptr i8))] (-> void)
+  (when (and (not (.rename-starting (state))) (!= (p/cast i64 (.rename-field (state))) 0)
+    (= (p/cast i64 (msg (ptr i8) notification (sel c"object") [])) (p/cast i64 (.rename-field (state)))))
+    (rename-finish! true)))
+
+(defn tool-bounds [(bounds (ptr i8))] (-> Rect)
+  (rect (max 0.0 (store/value bounds c"x")) (max 0.0 (store/value bounds c"y"))
+            (max 180.0 (store/value bounds c"width"))
+            (max 80.0 (store/value bounds c"height"))))
+
+;;; Where PROJECT's canvas is looking.
+(defn project-camera [(project i64)] (-> model/Camera)
+  (if (= project (.project (board/state)))
+      (.camera (board/state))
+      (let [saved (store/at (.projects (state)) project)
+            zoom (store/value saved c"cameraZoom")]
+        (model/Camera :x (store/value saved c"cameraX")
+                      :y (store/value saved c"cameraY")
+                      :zoom (if (> zoom 0.0) zoom 1.0)))))
+
+(defn extension-pane! [(effect (ptr i8)) (workspace i64) (kind i64) (target (ptr i8))] (-> (ptr board/Pane))
+  (let [title (u/text (store/get effect c"title"))]
+    (let [bounds (store/get effect c"bounds")]
+      (cond (store/flag? effect c"background")
+              (board/add-beside! kind title target workspace (project-camera workspace))
+            (and (store/kind? bounds c"NSDictionary") (> (store/value bounds c"width") 0.0) (> (store/value bounds c"height") 0.0))
+        (board/create-in! kind title target (sessions/identifier)
+          (tool-bounds bounds) workspace)
+            :else
+        (if (= workspace (.project (board/state))) (board/add! kind title target)
+      (board/create-in! kind title target
+        (msg (ptr i8) (msg (ptr i8) (class c"NSUUID") (sel c"UUID") []) (sel c"UUIDString") [])
+        (rect 24.0 24.0 680.0 500.0) workspace))))))
+
+;;; With no current project, extension commands run with no directory or project.
+(defn extension-context! [] (-> void)
+  (if (has-project?)
+    (ext/context! (current-directory) (.project (board/state)) (project-id (.project (board/state))))
+    (ext/context! (nil) -1 (nil)))
+  (let [panes (store/array)]
+    (for [i 0 (board/count)]
+      (let [pane (board/at i)]
+        (when (= (.project pane) (.project (board/state)))
+          (let [info (store/dictionary)]
+            (store/put! info c"id" (.id pane)) (store/put! info c"title" (.title pane))
+            (store/put! info c"kind" (ns (cond (= (.kind pane) 0) c"terminal" (= (.kind pane) 3) c"native" (= (.kind pane) 4) c"html" :else c"web")))
+            (store/add! panes info) (do)))))
+    (ext/pane-context! panes)))
+
+(defn console-key? [(event (ptr i8))] (-> bool)
+  (and (= (msg i64 event (sel c"type") []) 10)
+       (= (msg u16 event (sel c"keyCode") []) (: 50 u16))
+       (= (& (msg u64 event (sel c"modifierFlags") []) 1966080) 262144)))
+
+(defn shortcut! [(event (ptr i8))] (-> bool)
+  (if (console-key? event) (do (console/toggle!) true)
+  (if (and (= (msg i64 event (sel c"type") []) 10)
+           (= (p/cast i64 (msg (ptr i8) event (sel c"window") [])) (p/cast i64 (.window (state))))
+           (!= (& (msg u64 event (sel c"modifierFlags") []) 1835008) 0))
+    (let [key (msg (ptr i8) event (sel c"charactersIgnoringModifiers") [])
+          binding (store/get (load (bindings/bindings))
+                     (utf8 (bindings/chord key (msg u64 event (sel c"modifierFlags") []))))
+          action (p/cast i64 (store/value binding c"action"))]
+      (cond (and (> action 0) (or (<= action 54) (= action 59) (= action 61))) (do (invoke! action) true)
+            (store/kind? (store/get binding c"command") c"NSString")
+              (do (extension-context!)
+                (ext/command! (ext/index-of (store/get binding c"extension"))
+                              (store/get binding c"command") (store/get binding c"argument")))
+            :else false))
+    false)))
+
+(defn reload-extensions! [] (-> void)
+  (let [saved (u/retain (ext/snapshot))]
+    (ext/dispose!) (ext/setup! saved) (release saved)
+    (retry-pipes!)
+    (board/revive-missing!)
+    (set! (.dirty (board/state)) true)))
+
+;;; The guide lives on a project's canvas. Revealing it with no project says so;
+;;; the automatic introduction just waits for a project.
+(defn shortcut-guide! [(reveal bool)] (-> void)
+  (cond (has-project?) (shortcut-guide-in-project! reveal)
+        reveal (do (need-project!) (do))
+        :else (do)))
+(defn shortcut-guide-in-project! [(reveal bool)] (-> void)
+  (let [current (.project (board/state)) project (store/at (.projects (state)) current)]
+    (when (or reveal (not (store/flag? project c"shortcutGuideIntroduced")))
+      (let [(mut found) (p/cast (ptr board/Pane) 0) (mut right) 20.0]
+        (for [i 0 (board/count)]
+          (let [v (board/at i)]
+            (when (= (.project v) current)
+              (set! right (max (load right) (+ (.x (.bounds v)) (.w (.bounds v)) 20.0)))
+              (when (and (= (.kind v) 3) (u/equal? (store/get (.model (.panel v)) c"extension") (ns c"lith.core"))
+                         (u/equal? (store/get (.model (.panel v)) c"id") (ns c"shortcut-guide")))
+                (set! found v)))))
+        (when (= (p/cast i64 (load found)) 0)
+          (set! found (board/create! 3 (ns c"Keyboard Shortcuts")
+            (runtime/read-text (u/resource c"config/shortcut-guide.json"))
+            (msg (ptr i8) (msg (ptr i8) (class c"NSUUID") (sel c"UUID") []) (sel c"UUIDString") [])
+            (rect (load right) 20.0 360.0 480.0))))
+        (store/put! project c"shortcutGuideIntroduced" (store/flag true))
+        (when reveal (board/reveal! (load found)))
+        (list!)))))

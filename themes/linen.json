@@ -1,0 +1,36 @@
+{
+  "id": "Linen",
+  "appearance": "light",
+  "fontSize": 13,
+  "colors": {
+    "canvas": "#eeeae2",
+    "sidebar": "#e5e0d7",
+    "surface": "#faf7f0",
+    "text": "#263637",
+    "muted": "#687a79",
+    "accent": "#347c71",
+    "border": "#c5cdc4",
+    "terminalBackground": "#faf7f0",
+    "terminalForeground": "#263637",
+    "terminalCursor": "#347c71",
+    "terminalSelection": "#d5e5d8"
+  },
+  "terminalPalette": [
+    "#1b2329",
+    "#e06c75",
+    "#98c379",
+    "#e5c07b",
+    "#61afef",
+    "#c678dd",
+    "#56b6c2",
+    "#dce5e7",
+    "#59646e",
+    "#f08a91",
+    "#b4d88c",
+    "#f0d396",
+    "#83c3f7",
+    "#dba0ec",
+    "#80ccd3",
+    "#ffffff"
+  ]
+}

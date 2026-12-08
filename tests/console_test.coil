@@ -1,0 +1,34 @@
+(module lith.console-test)
+(import "lith.native" :use *)
+(import "lith.util" :as u)
+(import "lith.storage" :as store)
+(import "lith.console" :as console)
+
+(defn last-text [(tab i64)] (-> (ptr i8))
+  (store/get (store/at (console/entries tab) (- (store/count (console/entries tab)) 1)) c"text"))
+
+(deftest errors-not-seen-are-counted-on-their-tab
+  (let [pool (new c"NSAutoreleasePool")]
+    (console/extension! (ns c"local.x") c"log" (ns c"hello"))
+    (console/extension! (ns c"local.x") c"error" (ns c"boom"))
+    (console/note! c"info" (ns c"") (ns c"Saved"))
+    (assert (= (console/unseen 1) 1))
+    (assert (= (console/unseen 0) 0))
+    (assert (u/equal? (last-text 1) (ns c"boom")))
+    (assert (u/equal? (store/get (store/at (console/entries 1) 0) c"source") (ns c"local.x")))
+    (release pool)))
+
+(deftest files-are-named-not-given-as-urls
+  (let [pool (new c"NSAutoreleasePool")]
+    (console/extension! (ns c"local.x") c"error"
+                        (ns c"failed\ndeeper@file:///Users/me/Library/Application%20Support/Lith/extensions/local.x/index.js:3:35"))
+    (assert (u/equal? (last-text 1) (ns c"failed\ndeeper@index.js:3:35")))
+    (release pool)))
+
+(deftest only-the-newest-entries-are-kept
+  (let [pool (new c"NSAutoreleasePool")]
+    (for [i 0 2300]
+      (console/note! c"log" (ns c"") (indexed-string c"line " i c"")))
+    (assert (<= (store/count (console/entries 0)) 2200))
+    (assert (u/equal? (last-text 0) (ns c"line 2299")))
+    (release pool)))

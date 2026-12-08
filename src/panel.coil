@@ -1,0 +1,373 @@
+(module lith.panel)
+(import "lith.native" :use *)
+(import "lith.util" :as u)
+(import "lith.storage" :as store)
+(import "lith.theme" :as theme)
+(import "lith.extensions" :as ext)
+(import "coil.primitive" :as p)
+(import "coil.alloc" :as alloc)
+(import "coil.math" :use [max min])
+
+(defstruct Panel
+  [(view (ptr i8))
+   (document (ptr i8))
+   (target (ptr i8))
+   (model (ptr i8))
+   (worker i64)
+   (width f64)
+   (height f64)])
+
+(defn key [] (-> (ptr i8))
+  (p/alloc-static i8))
+
+(defn action [(self (ptr i8)) (cmd (ptr i8)) (sender (ptr i8))] (-> void)
+  (let [pnl (p/cast (ptr Panel) (objc_getAssociatedObject self (key)))
+        node (objc_getAssociatedObject sender (key))
+        type (store/get node c"type")
+        argument
+          (cond (u/equal? type (ns c"input")) (msg (ptr i8) sender (sel c"stringValue") [])
+                (u/equal? type (ns c"select"))
+                  (store/get (store/at (store/get node c"options") (msg i64 sender (sel c"indexOfSelectedItem") [])) c"value")
+                (u/equal? type (ns c"toggle"))
+                  (let [value (store/dictionary)]
+                    (store/put! value c"value" (store/flag (!= (msg i64 sender (sel c"state") []) 0)))
+                    (when (!= (p/cast i64 (store/get node c"argument")) 0)
+                      (store/put! value c"argument" (store/get node c"argument")) (do)) value)
+                :else (store/get node c"argument"))]
+    (ext/command! (ext/index-of (store/get (.model pnl) c"extension"))
+                  (u/text (store/get node c"command"))
+                  argument)
+    (do)))
+
+(defn target-class [] (-> (ptr i8))
+  (let [cls (class c"LithPanelActions")]
+    (if (!= (p/cast i64 cls) 0)
+        cls
+        (let [new-class
+                (objc_allocateClassPair (class c"NSObject")
+                                        c"LithPanelActions"
+                                        0)]
+          (method! new-class
+                   c"action:"
+                   (p/cast (ptr i8) (fnptr-of action))
+                   c"v@:@")
+          (objc_registerClassPair new-class)
+          new-class))))
+
+(defn valid-view? [(node (ptr i8)) (depth i64)] (-> bool)
+  (let [type (store/get node c"type")]
+    (cond (> depth 12) false
+          (or (u/equal? type (ns c"column")) (u/equal? type (ns c"row")))
+            (let [children (store/get node c"children")
+                  (mut ok)
+                    (and (store/kind? children c"NSArray")
+                         (<= (store/count children) 32))]
+              (for [i 0 (store/count children)]
+                (when (not (valid-view? (store/at children i) (+ depth 1)))
+                  (set! ok false)))
+              (load ok))
+          (u/equal? type (ns c"text"))
+            (and (store/kind? (store/get node c"text") c"NSString")
+                 (< (msg u64 (store/get node c"text") (sel c"length") []) 8192))
+          (u/equal? type (ns c"button"))
+            (and (store/kind? (store/get node c"title") c"NSString")
+                 (store/kind? (store/get node c"command") c"NSString"))
+          (u/equal? type (ns c"input"))
+            (and (store/kind? (store/get node c"label") c"NSString")
+                 (store/kind? (store/get node c"value") c"NSString")
+                 (store/kind? (store/get node c"command") c"NSString"))
+          (u/equal? type (ns c"toggle"))
+            (and (store/kind? (store/get node c"title") c"NSString")
+                 (store/numeric? node c"value") (store/kind? (store/get node c"command") c"NSString"))
+          (u/equal? type (ns c"select"))
+            (let [options (store/get node c"options")
+                  (mut valid) (and (store/kind? options c"NSArray") (> (store/count options) 0)
+                    (<= (store/count options) 100) (store/kind? (store/get node c"value") c"NSString")
+                    (store/kind? (store/get node c"command") c"NSString"))]
+              (for [i 0 (store/count options)]
+                (when (not (and (store/kind? (store/get (store/at options i) c"label") c"NSString")
+                                (store/kind? (store/get (store/at options i) c"value") c"NSString"))) (set! valid false)))
+              (load valid))
+          (u/equal? type (ns c"progress"))
+            (and (store/numeric? node c"value") (>= (store/value node c"value") 0.0) (<= (store/value node c"value") 1.0))
+          :else (u/equal? type (ns c"separator")))))
+
+(defn height-of [(node (ptr i8))] (-> f64)
+  (let [type (store/get node c"type")]
+    (cond (u/equal? type (ns c"column"))
+            (let [(mut h) 0.0
+                  children (store/get node c"children")]
+              (for [i 0 (store/count children)]
+                (set! h (+ (load h) (height-of (store/at children i)) 12.0)))
+              (load h))
+          (u/equal? type (ns c"row"))
+            (let [(mut h) 0.0
+                  children (store/get node c"children")]
+              (for [i 0 (store/count children)]
+                (set! h (max (load h) (height-of (store/at children i)))))
+              (load h))
+          (u/equal? type (ns c"input")) 72.0
+          (u/equal? type (ns c"separator")) 12.0
+          (or (u/equal? type (ns c"button")) (u/equal? type (ns c"toggle")) (u/equal? type (ns c"select"))) 34.0
+          (u/equal? type (ns c"progress")) 20.0
+          :else 50.0)))
+
+(defn render! [(pnl (ptr Panel)) (node (ptr i8)) (x f64) (y f64) (w f64)]
+  (-> void)
+  (let [type (store/get node c"type")
+        parent (.document pnl)
+        h (height-of node)]
+    (cond (u/equal? type (ns c"column"))
+            (let [(mut cursor) (+ y h)
+                  children (store/get node c"children")]
+              (for [i 0 (store/count children)]
+                (let [child (store/at children i)
+                      ch (height-of child)]
+                  (render! pnl child x (- (load cursor) ch) w)
+                  (set! cursor (- (load cursor) ch 12.0)))))
+          (u/equal? type (ns c"row"))
+            (let [children (store/get node c"children")
+                  n (store/count children)
+                  width
+                    (/ (- w (* 10.0 (p/cast f64 (max 0 (- n 1)))))
+                       (p/cast f64 (max 1 n)))]
+              (for [i 0 n]
+                (render! pnl
+                         (store/at children i)
+                         (+ x (* (p/cast f64 i) (+ width 10.0)))
+                         y
+                         width)))
+          (u/equal? type (ns c"text"))
+            (let [style (store/get node c"style")
+                  label
+                    (label parent
+                           (utf8 (u/text (store/get node c"text")))
+                           (rect x y w h)
+                           (if (u/equal? style (ns c"title"))
+                               24.0
+                               (store/value (theme/current) c"fontSize"))
+                           false)]
+              (theme/foreground! label
+                                 (if (u/equal? style (ns c"muted"))
+                                     c"muted"
+                                     c"text"))
+              ;; Body text is the theme's fontSize exactly, not a scaled UI size.
+              (when (not (u/equal? style (ns c"title")))
+                (msg i64 label (sel c"setFont:") [(ptr i8)]
+                     (ui-font-exact (store/value (theme/current) c"fontSize") 0.2)) (do))
+              (msg i64 label (sel c"setMaximumNumberOfLines:") [i64] 3)
+              (msg i64 label (sel c"setLineBreakMode:") [u64] 0)
+              (do))
+          (u/equal? type (ns c"button"))
+            (let [v
+                    (u/button parent
+                              (utf8 (u/text (store/get node c"title")))
+                              (rect x y w 32.0)
+                              (.target pnl)
+                              c"action:"
+                              0)]
+              (objc_setAssociatedObject v (key) node 1)
+              (do))
+          (u/equal? type (ns c"input"))
+            (let [lbl
+                    (label parent
+                           (utf8 (u/text (store/get node c"label")))
+                           (rect x (+ y 40.0) w 24.0)
+                           12.0
+                           true)
+                  input
+                    (u/text-field parent
+                                  (u/text (store/get node c"value"))
+                                  (rect x y w 34.0))]
+              (theme/foreground! lbl c"muted")
+              (theme/foreground! input c"text")
+              (msg i64
+                   input
+                   (sel c"setBackgroundColor:")
+                   [(ptr i8)]
+                   (theme/color-of c"surface"))
+              (msg i64 input (sel c"setTarget:") [(ptr i8)] (.target pnl))
+              (msg i64 input (sel c"setAction:") [(ptr i8)] (sel c"action:"))
+              (objc_setAssociatedObject input (key) node 1)
+              (do))
+          (u/equal? type (ns c"toggle"))
+            (let [v (u/button parent (utf8 (store/get node c"title")) (rect x y w 32.0) (.target pnl) c"action:" 0)]
+              (msg i64 v (sel c"setButtonType:") [u64] 3)
+              (msg i64 v (sel c"setState:") [i64] (if (store/flag? node c"value") 1 0))
+              (objc_setAssociatedObject v (key) node 1) (do))
+          (u/equal? type (ns c"select"))
+            (let [v (msg (ptr i8) (msg (ptr i8) (class c"NSPopUpButton") (sel c"alloc") [])
+                          (sel c"initWithFrame:pullsDown:") [Rect i8] (rect x y w 32.0) (: 0 i8))
+                  options (store/get node c"options")]
+              (for [i 0 (store/count options)]
+                (msg i64 v (sel c"addItemWithTitle:") [(ptr i8)] (store/get (store/at options i) c"label"))
+                (when (u/equal? (store/get node c"value") (store/get (store/at options i) c"value"))
+                  (msg i64 v (sel c"selectItemAtIndex:") [i64] i) (do)))
+              (msg i64 v (sel c"setTarget:") [(ptr i8)] (.target pnl))
+              (msg i64 v (sel c"setAction:") [(ptr i8)] (sel c"action:"))
+              (objc_setAssociatedObject v (key) node 1)
+              (msg i64 parent (sel c"addSubview:") [(ptr i8)] v) (release v))
+          (u/equal? type (ns c"progress"))
+            (let [v (new c"NSProgressIndicator")]
+              (frame! v (rect x y w 20.0))
+              (msg i64 v (sel c"setIndeterminate:") [i8] (: 0 i8))
+              (msg i64 v (sel c"setMinValue:") [f64] 0.0)
+              (msg i64 v (sel c"setMaxValue:") [f64] 1.0)
+              (msg i64 v (sel c"setDoubleValue:") [f64] (store/value node c"value"))
+              (msg i64 parent (sel c"addSubview:") [(ptr i8)] v) (release v))
+          :else
+            (let [line (view parent (rect x (+ y 6.0) w 1.0))]
+              (theme/background! line c"border")))))
+
+(defn preserve-input! [(pnl (ptr Panel))] (-> void)
+  (let [children (msg (ptr i8) (.document pnl) (sel c"subviews") [])]
+    (for [i 0 (store/count children)]
+      (let [v (store/at children i)
+            node (objc_getAssociatedObject v (key))]
+        (when (u/equal? (store/get node c"type") (ns c"input"))
+          (store/put! node c"value" (msg (ptr i8) v (sel c"stringValue") []))
+          0)))))
+
+(defn resize! [(pnl (ptr Panel)) (r Rect)] (-> void)
+  (frame! (.view pnl) r)
+  (when (or (!= (.width pnl) (.w r)) (!= (.height pnl) (.h r)))
+    (set! (.width pnl) (.w r))
+    (set! (.height pnl) (.h r))
+    (reflow! pnl)))
+
+(defn rebuild! [(pnl (ptr Panel))] (-> void)
+  (let [children
+          (msg (ptr i8)
+               (msg (ptr i8) (.document pnl) (sel c"subviews") [])
+               (sel c"copy")
+               [])
+        model (store/get (.model pnl) c"view")
+        height (max (.height pnl) (+ 56.0 (height-of model)))]
+    (for [i 0 (store/count children)]
+      (msg i64 (store/at children i) (sel c"removeFromSuperview") []))
+    (release children)
+    (frame! (.document pnl) (rect 0.0 0.0 (.width pnl) height))
+    (theme/background! (.document pnl) c"surface")
+    (render! pnl
+             model
+             24.0
+             (- height 24.0 (height-of model))
+             (- (.width pnl) 48.0))
+    (do)))
+
+(defn same-shape? [(a (ptr i8)) (b (ptr i8))] (-> bool)
+  (let [children-a (store/get a c"children") children-b (store/get b c"children")
+        (mut same) (and (u/equal? (store/get a c"type") (store/get b c"type"))
+                       (= (store/count children-a) (store/count children-b))
+                       (or (not (u/equal? (store/get a c"type") (ns c"input")))
+                           (u/equal? (store/get a c"command") (store/get b c"command")))
+                       (or (not (u/equal? (store/get a c"type") (ns c"text")))
+                           (u/equal? (u/text (store/get a c"style")) (u/text (store/get b c"style")))))]
+    (for [i 0 (store/count children-a)]
+      (when (not (same-shape? (store/at children-a i) (store/at children-b i))) (set! same false)))
+    (load same)))
+
+;;; Reconcile stable control trees without interrupting selection or field editors.
+(defn update-controls! [(views (ptr i8)) (old (ptr i8)) (node (ptr i8)) (cursor (ptr i64))] (-> void)
+  (let [type (store/get node c"type") children (store/get node c"children")]
+    (if (or (u/equal? type (ns c"column")) (u/equal? type (ns c"row")))
+      (for [i 0 (store/count children)]
+        (update-controls! views (store/at (store/get old c"children") i) (store/at children i) cursor))
+      (let [v (store/at views (load cursor))]
+        (cond (u/equal? type (ns c"input"))
+          (do (msg i64 v (sel c"setStringValue:") [(ptr i8)] (store/get node c"label"))
+            (set! cursor (+ (load cursor) 1))
+            (let [input (store/at views (load cursor))]
+              (when (not (u/equal? (store/get old c"value") (store/get node c"value")))
+                (msg i64 input (sel c"setStringValue:") [(ptr i8)] (store/get node c"value")) (do))
+              (objc_setAssociatedObject input (key) node 1) (do)))
+          (u/equal? type (ns c"text"))
+            (do (msg i64 v (sel c"setStringValue:") [(ptr i8)] (store/get node c"text")) (do))
+          (or (u/equal? type (ns c"button")) (u/equal? type (ns c"toggle")))
+            (do (msg i64 v (sel c"setTitle:") [(ptr i8)] (store/get node c"title"))
+              (when (u/equal? type (ns c"toggle"))
+                (msg i64 v (sel c"setState:") [i64] (if (store/flag? node c"value") 1 0)) (do))
+              (objc_setAssociatedObject v (key) node 1) (do))
+          (u/equal? type (ns c"select"))
+            (let [options (store/get node c"options")]
+              (when (= (msg i8 options (sel c"isEqual:") [(ptr i8)] (store/get old c"options")) (: 0 i8))
+                (msg i64 v (sel c"removeAllItems") [])
+                (for [i 0 (store/count options)]
+                  (msg i64 v (sel c"addItemWithTitle:") [(ptr i8)] (store/get (store/at options i) c"label")) (do)))
+              (for [i 0 (store/count options)]
+                (when (u/equal? (store/get node c"value") (store/get (store/at options i) c"value"))
+                  (msg i64 v (sel c"selectItemAtIndex:") [i64] i) (do)))
+              (objc_setAssociatedObject v (key) node 1) (do))
+          (u/equal? type (ns c"progress"))
+            (do (msg i64 v (sel c"setDoubleValue:") [f64] (store/value node c"value")) (do))
+          :else (do))
+        (set! cursor (+ (load cursor) 1))))))
+
+(defn update! [(pnl (ptr Panel)) (value (ptr i8))] (-> void)
+  (when (valid-view? (store/get value c"view") 0)
+    (let [old (store/get (.model pnl) c"view") node (store/get value c"view")
+          same (same-shape? old node) (mut cursor) 0]
+      (when same (update-controls! (msg (ptr i8) (.document pnl) (sel c"subviews") []) old node cursor))
+      (release (.model pnl))
+      (set! (.model pnl) (u/retain value))
+      (if same (reflow! pnl) (rebuild! pnl)))))
+
+(defn create! [(parent (ptr i8)) (r Rect) (value (ptr i8)) (worker i64)]
+  (-> (ptr Panel))
+  (let [pnl (alloc/box! (alloc/malloc-allocator) Panel (zeroed Panel))
+        scroll (new c"NSScrollView")
+        document (new c"NSView")
+        target (msg (ptr i8) (target-class) (sel c"new") [])]
+    (set! (.view pnl) scroll)
+    (set! (.document pnl) document)
+    (set! (.target pnl) target)
+    (set! (.worker pnl) worker)
+    (set! (.model pnl) (u/retain value))
+    (objc_setAssociatedObject target (key) (p/cast (ptr i8) pnl) 0)
+    (msg i64 scroll (sel c"setHasVerticalScroller:") [i8] (: 1 i8))
+    (msg i64 document (sel c"setWantsLayer:") [i8] (: 1 i8))
+    (msg i64 scroll (sel c"setDocumentView:") [(ptr i8)] document)
+    (msg i64 parent (sel c"addSubview:") [(ptr i8)] scroll)
+    (frame! scroll r)
+    (set! (.width pnl) (.w r))
+    (set! (.height pnl) (.h r))
+    (msg i64 document (sel c"setAutoresizesSubviews:") [i8] (: 0 i8))
+    (rebuild! pnl)
+    pnl))
+
+(defn destroy! [(pnl (ptr Panel))] (-> void)
+  (msg i64 (.view pnl) (sel c"removeFromSuperview") [])
+  (release (.view pnl))
+  (release (.document pnl))
+  (release (.target pnl))
+  (release (.model pnl))
+  (alloc/destroy [Panel] (alloc/malloc-allocator) pnl))
+
+;;; Resize existing controls in place, preserving the field editor, selection and IME.
+(defn place! [(pnl (ptr Panel)) (node (ptr i8)) (x f64) (y f64) (w f64) (cursor (ptr i64))] (-> void)
+  (let [type (store/get node c"type") h (height-of node)
+        children (store/get node c"children") views (msg (ptr i8) (.document pnl) (sel c"subviews") [])]
+    (cond (u/equal? type (ns c"column"))
+      (let [(mut top) (+ y h)]
+        (for [i 0 (store/count children)]
+          (let [child (store/at children i) ch (height-of child)]
+            (place! pnl child x (- (load top) ch) w cursor)
+            (set! top (- (load top) ch 12.0)))))
+      (u/equal? type (ns c"row"))
+        (let [n (store/count children) width (/ (- w (* 10.0 (p/cast f64 (max 0 (- n 1))))) (p/cast f64 (max 1 n)))]
+          (for [i 0 n] (place! pnl (store/at children i) (+ x (* (p/cast f64 i) (+ width 10.0))) y width cursor)))
+      :else
+        (do
+          (if (u/equal? type (ns c"input"))
+            (do (frame! (store/at views (load cursor)) (rect x (+ y 40.0) w 24.0))
+                (set! cursor (+ (load cursor) 1))
+                (frame! (store/at views (load cursor)) (rect x y w 34.0)) (do))
+            (do (frame! (store/at views (load cursor))
+                 (if (u/equal? type (ns c"separator")) (rect x (+ y 6.0) w 1.0)
+                   (rect x y w (if (u/equal? type (ns c"button")) 32.0 h)))) (do)))
+          (set! cursor (+ (load cursor) 1))))))
+(defn reflow! [(pnl (ptr Panel))] (-> void)
+  (let [model (store/get (.model pnl) c"view") height (max (.height pnl) (+ 56.0 (height-of model))) (mut cursor) 0]
+    (msg i64 (.document pnl) (sel c"setAutoresizesSubviews:") [i8] (: 0 i8))
+    (frame! (.document pnl) (rect 0.0 0.0 (.width pnl) height))
+    (place! pnl model 24.0 (- height 24.0 (height-of model)) (- (.width pnl) 48.0) cursor)))

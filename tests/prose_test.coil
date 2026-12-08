@@ -1,0 +1,45 @@
+(module lith.prose-test)
+(import "lith.native" :use *)
+(import "lith.util" :as u)
+(import "lith.prose" :as prose)
+(import "coil.primitive" :as p)
+
+(defn black [] (-> (ptr i8)) (msg (ptr i8) (class c"NSColor") (sel c"blackColor") []))
+
+(defn shown [(text (ptr i8))] (-> (ptr i8))
+  (prose/markdown (ns text) (prose/Look :size 13.0 :weight 0.0 :color (black) :code (black)) 0.0 (black) (black)))
+
+;;; The space above the paragraph that holds the character at INDEX.
+(defn space-above [(out (ptr i8)) (index u64)] (-> f64)
+  (msg f64 (msg (ptr i8) out (sel c"attribute:atIndex:effectiveRange:") [(ptr i8) u64 (ptr i8)] (ns c"NSParagraphStyle") index (nil))
+       (sel c"paragraphSpacingBefore") []))
+
+(defn index-of [(out (ptr i8)) (part (ptr i8))] (-> u64)
+  (.location (msg Range (msg (ptr i8) out (sel c"string") []) (sel c"rangeOfString:") [(ptr i8)] (ns part))))
+
+(deftest lists-and-headings-lose-their-markup
+  (let [pool (new c"NSAutoreleasePool")
+        out (msg (ptr i8) (shown c"## Done\n\n- **one** thing\n2. two") (sel c"string") [])]
+    (assert (u/equal? out (ns c"Done\n•\tone thing\n2.\ttwo")))
+    (release pool)))
+
+(deftest code-after-a-blank-line-keeps-its-gap
+  (let [pool (new c"NSAutoreleasePool")
+        out (shown c"1. Open it\n\n```js\nrun();\n```\nAfter.")]
+    (assert (> (space-above out (index-of out c"run();")) 0.0))
+    (assert (> (space-above out (index-of out c"After.")) 0.0))
+    (release pool)))
+
+(deftest code-straight-after-text-has-no-gap
+  (let [pool (new c"NSAutoreleasePool")
+        out (shown c"Here:\n```\nrun();\n```")]
+    (assert (= (space-above out (index-of out c"run();")) 0.0))
+    (release pool)))
+
+(deftest only-the-code-is-shaded
+  (let [pool (new c"NSAutoreleasePool")
+        out (shown c"Open it\n\n```\nrun();\n```")
+        before (- (index-of out c"run();") (: 1 u64))]
+    (assert (= (p/cast i64 (msg (ptr i8) out (sel c"attribute:atIndex:effectiveRange:") [(ptr i8) u64 (ptr i8)]
+                                 (ns c"NSBackgroundColor") before (nil))) 0))
+    (release pool)))

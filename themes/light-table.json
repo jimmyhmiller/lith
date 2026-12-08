@@ -1,0 +1,51 @@
+{
+  "id": "Light Table",
+  "appearance": "dark",
+  "fontSize": 13,
+  "colors": {
+    "canvas": "#222222",
+    "sidebar": "#202020",
+    "surface": "#303030",
+    "text": "#dce5e7",
+    "muted": "#98aab4",
+    "accent": "#33b5c5",
+    "border": "#37464e",
+    "terminalBackground": "#11171b",
+    "terminalForeground": "#dce5e7",
+    "terminalCursor": "#83bdb3",
+    "terminalSelection": "#34514f",
+    "routeSurface": "#16091c",
+    "modelSurface": "#231509",
+    "templateSurface": "#08181a",
+    "resultSurface": "#101012",
+    "previewSurface": "#294b62",
+    "codeSurface": "#323232",
+    "syntaxKeyword": "#c885ed",
+    "syntaxString": "#86bbd3",
+    "syntaxNumber": "#e3b179",
+    "paneHeader": "#303030"
+  },
+  "terminalPalette": [
+    "#1b2329",
+    "#e06c75",
+    "#98c379",
+    "#e5c07b",
+    "#61afef",
+    "#c678dd",
+    "#56b6c2",
+    "#dce5e7",
+    "#59646e",
+    "#f08a91",
+    "#b4d88c",
+    "#f0d396",
+    "#83c3f7",
+    "#dba0ec",
+    "#80ccd3",
+    "#ffffff"
+  ],
+  "metrics": {
+    "paneCornerRadius": 6,
+    "paneBorderWidth": 0,
+    "floatingToolChrome": 1
+  }
+}

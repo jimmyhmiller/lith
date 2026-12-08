@@ -1,0 +1,520 @@
+(module lith.speech-engine)
+(import "coil.cc" :as cc)
+(import "coil.math" :as math)
+(import "coil.primitive" :as p)
+
+;;; Dictation's engine: cuts the microphone's audio into phrases and turns them, in order,
+;;; into words. A phrase is decoded again as it grows, so its words show early and settle
+;;; when it ends. No AppKit, because it runs on its own thread. The rules and numbers are
+;;; Phonon's own, apart from the cap on a phrase's length.
+
+(extern malloc :cc (cc/C) [u64] (-> (ptr i8)))
+(extern realloc :cc (cc/C) [(ptr i8) u64] (-> (ptr i8)))
+(extern free :cc (cc/C) [(ptr i8)] (-> void))
+(extern memcpy :cc (cc/C) [(ptr i8) (ptr i8) u64] (-> (ptr i8)))
+(extern memmove :cc (cc/C) [(ptr i8) (ptr i8) u64] (-> (ptr i8)))
+(extern memcmp :cc (cc/C) [(ptr i8) (ptr i8) u64] (-> i32))
+(extern strdup :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern strlen :cc (cc/C) [(ptr i8)] (-> u64))
+(extern strcmp :cc (cc/C) [(ptr i8) (ptr i8)] (-> i32))
+(extern strnstr :cc (cc/C) [(ptr i8) (ptr i8) u64] (-> (ptr i8)))
+(extern strcasestr :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+(extern strtol :cc (cc/C) [(ptr i8) (ptr (ptr i8)) i32] (-> i64))
+(extern log10f :cc (cc/C) [f32] (-> f32))
+
+(const RATE 16000)
+
+;;; Loudness is measured over 50 ms blocks.
+(const BLOCK 800)
+
+;;; A phrase ends after 0.7 s of quiet following speech.
+(const QUIET-BLOCKS 14)
+
+;;; A phrase ends at 15 s regardless, at the quietest block in its last 5 s.
+(const LONGEST-BLOCKS 300)
+
+(const LOOKBACK-BLOCKS 100)
+
+;;; What an idle microphone keeps when 15 s of room tone is dropped.
+(const IDLE-KEEP 16000)
+
+;;; A phrase's words first show at this much audio, then again for each this much more.
+(const FIRST-PREVIEW 5600)
+
+(const PREVIEW-EVERY 8000)
+
+;;; Words from audio that reaches this far into the quiet after speech are final. A decode of
+;;; more quiet would say the same.
+(const TAIL-BLOCKS 4)
+
+;;; A model now and then hears nothing in a whole phrase it had followed until then. Words
+;;; from at least this much of it stand. From less, hearing nothing is the correction.
+(const FALLBACK 16000)
+
+;;; A mark asked for in the middle of a word waits for the word to end, which is this much
+;;; quiet, because a model makes nothing of half a word. In speech without such a gap it
+;;; waits no longer than the second of these, and the quietest moment in that will do.
+(const GAP-BLOCKS 2)
+(const MARK-BLOCKS 10)
+(const MAX-MARKS 64)
+
+;;; ---- audio ----------------------------------------------------------------------
+
+(defstruct Samples [(data (ptr f32)) (len i64) (cap i64)])
+
+(defn samples-reserve! [(b (ptr Samples)) (wanted i64)] (-> i64)
+  (when (> wanted (.cap b))
+    (let [cap (if (> wanted (* 2 (.cap b))) wanted (* 2 (.cap b)))]
+      (set! (.data b)
+            (p/cast (ptr f32)
+                    (realloc (p/cast (ptr i8) (.data b)) (p/cast u64 (* cap 4)))))
+      (set! (.cap b) cap)
+      0))
+  0)
+
+(defn samples-push! [(b (ptr Samples)) (from (ptr f32)) (count i64)] (-> i64)
+  (samples-reserve! b (+ (.len b) count))
+  (memcpy (p/cast (ptr i8) (index (.data b) (.len b)))
+          (p/cast (ptr i8) from)
+          (p/cast u64 (* count 4)))
+  (set! (.len b) (+ (.len b) count))
+  0)
+
+(defn samples-free! [(b (ptr Samples))] (-> i64)
+  (free (p/cast (ptr i8) (.data b)))
+  (set! b (zeroed Samples))
+  0)
+
+;;; How loud COUNT samples are, from 0 at -60 dB or quieter to 1 at full scale.
+(defn level-of [(samples (ptr f32)) (count i64)] (-> f32)
+  (if (<= count 0)
+      (: 0.0 f32)
+      (let [(mut sum) (: 0.0 f32)]
+        (for [i 0 count]
+          (let [sample (load (index samples i))]
+            (set! sum (+ (load sum) (* sample sample)))))
+        (let [rms (math/sqrt (/ (load sum) (p/cast f32 count)))
+              db (* (: 20.0 f32) (log10f (+ rms (: 0.000000001 f32))))
+              level (/ (+ db (: 60.0 f32)) (: 60.0 f32))]
+          (cond (< level (: 0.0 f32)) (: 0.0 f32)
+                (> level (: 1.0 f32)) (: 1.0 f32)
+                :else level)))))
+
+;;; ---- phrases --------------------------------------------------------------------
+
+;;; What is waiting to be decoded, in order. A mark has no audio: it says that everything
+;;; spoken before it was asked for has been decoded. TEXT is its words if they are known, and
+;;; then it has no audio either. With audio, they are the words to fall back on, or nil.
+(defstruct Item [(audio Samples) (text (ptr i8)) (mark i64)])
+
+(defstruct Items [(all (ptr Item)) (len i64) (cap i64) (head i64)])
+
+(defn add-item! [(q (ptr Items)) (audio Samples) (text (ptr i8)) (mark i64)] (-> i64)
+  (when (>= (.len q) (.cap q))
+    (let [cap (if (= (.cap q) 0) 8 (* 2 (.cap q)))]
+      (set! (.all q)
+            (p/cast (ptr Item)
+                    (realloc (p/cast (ptr i8) (.all q))
+                             (p/cast u64 (* cap (p/cast i64 (sizeof Item)))))))
+      (set! (.cap q) cap)))
+  (set! (index (.all q) (.len q)) (Item :audio audio :text text :mark mark))
+  (set! (.len q) (+ (.len q) 1))
+  0)
+
+(defn waiting? [(q (ptr Items))] (-> bool)
+  (< (.head q) (.len q)))
+
+(defn take-item! [(q (ptr Items))] (-> Item)
+  (let [item (load (index (.all q) (.head q)))]
+    (set! (.head q) (+ (.head q) 1))
+    (when (= (.head q) (.len q))
+      (set! (.head q) 0)
+      (set! (.len q) 0))
+    item))
+
+;;; The phrase being spoken: its audio, each block's loudness, and the last block that was
+;;; speech. Nothing is dropped from speech: a phrase keeps its trailing quiet, so phrases
+;;; end to end are a gap-free copy of what came in. Only room tone is trimmed. WORDS are what
+;;; its first WORDS-AT samples were last decoded as, or nil. Its MARKS are waiting for a word
+;;; to end, and were asked for after MARK-AT samples.
+(defstruct Phrase [(audio Samples) (rms Samples) (peak f32) (voiced bool) (last-voice i64)
+                   (words (ptr i8)) (words-at i64)
+                   (marks i64) (mark (array i64 64)) (mark-at (array i64 64))])
+
+;;; Whether the words it has are of everything said in it.
+(defn covered? [(ph (ptr Phrase))] (-> bool)
+  (and (!= (p/cast i64 (.words ph)) 0)
+       (>= (.words-at ph) (* BLOCK (+ (.last-voice ph) TAIL-BLOCKS)))))
+
+(defn restart! [(ph (ptr Phrase))] (-> i64)
+  (set! (.. ph rms len) 0)
+  (set! (.peak ph) (: 0.0 f32))
+  (set! (.voiced ph) false)
+  (set! (.last-voice ph) 0)
+  (free (.words ph))
+  (set! (.words ph) (p/cast (ptr i8) 0))
+  (set! (.words-at ph) 0)
+  0)
+
+;;; Add the marks asked for in the phrase's first COUNT samples after it, and keep the rest.
+(defn settle-marks! [(ph (ptr Phrase)) (count i64) (done (ptr Items))] (-> i64)
+  (let [(mut kept) 0]
+    (for [i 0 (.marks ph)]
+      (let [mark (get (.mark ph) i) at (get (.mark-at ph) i)]
+        (if (<= at count)
+            (add-item! done (zeroed Samples) (p/cast (ptr i8) 0) mark)
+            (do
+              (set! (.mark ph) (load kept) mark)
+              (set! (.mark-at ph) (load kept) (- at count))
+              (set! kept (+ (load kept) 1))
+              0))))
+    (set! (.marks ph) (load kept))
+    0))
+
+;;; End the phrase after its first COUNT samples. The rest starts the next.
+(defn cut! [(ph (ptr Phrase)) (count i64) (done (ptr Items))] (-> i64)
+  (let [(mut audio) (mut (.audio ph))
+        (mut finished) (zeroed Samples)
+        known (and (covered? ph) (>= count (* BLOCK (.last-voice ph))))]
+    (if known
+        (do
+          (add-item! done (load finished) (.words ph) 0)
+          (set! (.words ph) (p/cast (ptr i8) 0)))
+        (do
+          (samples-push! (mut finished) (.data audio) count)
+          (if (>= (.words-at ph) FALLBACK)
+              (do (add-item! done (load finished) (.words ph) 0) (set! (.words ph) (p/cast (ptr i8) 0)))
+              (do (add-item! done (load finished) (p/cast (ptr i8) 0) 0) (do)))))
+    (memmove (p/cast (ptr i8) (.data audio))
+             (p/cast (ptr i8) (index (.data audio) count))
+             (p/cast u64 (* (- (.len audio) count) 4)))
+    (set! (.len audio) (- (.len audio) count))
+    (settle-marks! ph count done)
+    (restart! ph)))
+
+(defn block-rms [(data (ptr f32))] (-> f32)
+  (let [(mut sum) (: 0.0 f32)]
+    (for [i 0 BLOCK]
+      (let [sample (load (index data i))]
+        (set! sum (+ (load sum) (* sample sample)))))
+    (math/sqrt (/ (load sum) (p/cast f32 BLOCK)))))
+
+(defn quietest-block [(ph (ptr Phrase)) (from i64) (to i64)] (-> i64)
+  (let [rms (.. ph rms data)
+        (mut best) (- to 1)]
+    (for [i from to]
+      (when (< (load (index rms i)) (load (index rms (load best))))
+        (set! best i)))
+    (load best)))
+
+;;; Drop all but the last second of a stretch that had no speech in it.
+(defn trim-idle! [(ph (ptr Phrase))] (-> i64)
+  (let [(mut audio) (mut (.audio ph))]
+    (memmove (p/cast (ptr i8) (.data audio))
+             (p/cast (ptr i8) (index (.data audio) (- (.len audio) IDLE-KEEP)))
+             (p/cast u64 (* IDLE-KEEP 4)))
+    (set! (.len audio) IDLE-KEEP)
+    (restart! ph)))
+
+(defn word-over? [(ph (ptr Phrase))] (-> bool)
+  (>= (- (.. ph rms len) (.last-voice ph)) GAP-BLOCKS))
+
+(defn phrase-push! [(ph (ptr Phrase)) (samples (ptr f32)) (count i64) (done (ptr Items))] (-> i64)
+  (samples-push! (mut (.audio ph)) samples count)
+  (let [audio (mut (.audio ph))
+        (mut rms) (mut (.rms ph))]
+    (while (< (.len rms) (/ (.len audio) BLOCK))
+      (let [i (.len rms)
+            blocks (+ i 1)
+            (mut level) (block-rms (index (.data audio) (* i BLOCK)))]
+        (samples-push! (mut rms) (mut level) 1)
+        (when (> (load level) (.peak ph)) (set! (.peak ph) (load level)))
+        (let [gate (* (: 0.18 f32) (.peak ph))
+              floor (: 0.004 f32)]
+          (when (> (load level) (if (> floor gate) floor gate))
+            (set! (.voiced ph) true)
+            (set! (.last-voice ph) blocks)))
+        (cond (and (.voiced ph) (>= (- blocks (.last-voice ph)) QUIET-BLOCKS))
+                (cut! ph (* blocks BLOCK) done)
+              (and (word-over? ph) (>= (* blocks BLOCK) (get (.mark-at ph) 0)) (> (.marks ph) 0))
+                (cut! ph (* blocks BLOCK) done)
+              (and (> (.marks ph) 0) (>= (- blocks MARK-BLOCKS) (/ (get (.mark-at ph) 0) BLOCK)))
+                (cut! ph (* BLOCK (+ (quietest-block ph (- blocks MARK-BLOCKS) blocks) 1)) done)
+              (< blocks LONGEST-BLOCKS) 0
+              (.voiced ph)
+                (cut! ph (* BLOCK (+ (quietest-block ph (- blocks LOOKBACK-BLOCKS) blocks) 1)) done)
+              :else (trim-idle! ph))))
+    0))
+
+;;; ---- text -----------------------------------------------------------------------
+
+(defn byte-at [(s (ptr i8)) (i i64)] (-> u8)
+  (p/cast u8 (load (index s i))))
+
+(defn space? [(c u8)] (-> bool)
+  (or (= c (: 32 u8))
+      (and (>= c (: 9 u8)) (<= c (: 13 u8)))))
+
+(defn closing-mark? [(c u8)] (-> bool)
+  (or (= c (: 46 u8))
+      (= c (: 44 u8))
+      (= c (: 33 u8))
+      (= c (: 63 u8))
+      (= c (: 59 u8))
+      (= c (: 58 u8))))
+
+;;; A copy of TEXT on one line: engines put newlines between segments, and
+;;; at a shell prompt a newline runs the line. Single spaces, and none before closing
+;;; punctuation that ends a word, so "the weekend ." is fixed but "a .5 inch" is not.
+(defn flatten-text [(text (ptr i8))] (-> (ptr i8))
+  (let [n (p/cast i64 (strlen text))
+        out (malloc (p/cast u64 (+ n 1)))
+        (mut at) 0
+        (mut pending) false]
+    (for [i 0 n]
+      (let [c (byte-at text i)]
+        (if (space? c)
+            (set! pending (> (load at) 0))
+            (do
+              (when (load pending)
+                (let [next (if (< (+ i 1) n) (byte-at text (+ i 1)) (: 32 u8))]
+                  (when (not (and (closing-mark? c) (space? next)))
+                    (set! (index out (load at)) (: 32 i8))
+                    (set! at (+ (load at) 1))
+                    0)
+                  0)
+                (set! pending false)
+                0)
+              (set! (index out (load at)) (p/cast i8 c))
+              (set! at (+ (load at) 1))
+              0))))
+    (set! (index out (load at)) (: 0 i8))
+    out))
+
+;;; ---- listening ------------------------------------------------------------------
+
+(const NOTHING 0)
+;;; The words of the phrase being spoken, as they stand. The next replaces them.
+(const PREVIEW 1)
+;;; A finished phrase's words, which replace its preview. Empty when it had none.
+(const SETTLED 2)
+;;; Everything spoken before this mark has settled.
+(const MARK 3)
+(const FAILED 4)
+
+(defstruct Heard [(kind i64) (text (ptr i8)) (mark i64)])
+
+(defn heard [(kind i64) (text (ptr i8)) (mark i64)] (-> Heard)
+  (Heard :kind kind :text text :mark mark))
+
+;;; DECODE turns samples into words in a new allocation, or gives nil if it could not.
+(defstruct Listener
+  [(phrase Phrase)
+   (items Items)
+   (decode (fnptr (cc/C) [(ptr f32) i64] (ptr i8)))
+   ;; How much of the phrase was last decoded, or -1, and whether its words are showing.
+   (preview-at i64)
+   (showing bool)])
+
+(defn listener [(decode (fnptr (cc/C) [(ptr f32) i64] (ptr i8)))] (-> Listener)
+  (let [(mut l) (zeroed Listener)]
+    (set! (.decode l) decode)
+    (set! (.preview-at l) -1)
+    (load l)))
+
+(defn listener-free! [(l (ptr Listener))] (-> i64)
+  (samples-free! (mut (.. l phrase audio)))
+  (samples-free! (mut (.. l phrase rms)))
+  (free (.. l phrase words))
+  (while (waiting? (mut (.items l)))
+    (let [(mut item) (take-item! (mut (.items l)))]
+      (samples-free! (mut (.audio item)))
+      (free (.text item))))
+  (free (p/cast (ptr i8) (.. l items all)))
+  0)
+
+(defn hear! [(l (ptr Listener)) (samples (ptr f32)) (count i64)] (-> i64)
+  (let [before (.. l items len)]
+    (phrase-push! (mut (.phrase l)) samples count (mut (.items l)))
+    (when (!= before (.. l items len)) (set! (.preview-at l) -1))
+    0))
+
+;;; Report MARK once all that was spoken before it has settled, ending the phrase here, or
+;;; where the word being spoken ends.
+(defn mark! [(l (ptr Listener)) (mark i64)] (-> i64)
+  (let [(mut ph) (mut (.phrase l))
+        at (.. ph audio len)
+        before (.. l items len)]
+    (cond (not (.voiced ph))
+            (do
+              (set! (.. ph audio len) 0)
+              (restart! (mut ph))
+              (add-item! (mut (.items l)) (zeroed Samples) (p/cast (ptr i8) 0) mark))
+          (= (.marks ph) MAX-MARKS)
+            (do (flush! l) (mark! l mark))
+          :else
+            (do
+              (set! (.mark ph) (.marks ph) mark)
+              (set! (.mark-at ph) (.marks ph) at)
+              (set! (.marks ph) (+ (.marks ph) 1))
+              (when (word-over? (mut ph)) (cut! (mut ph) at (mut (.items l))))))
+    (when (!= before (.. l items len)) (set! (.preview-at l) -1))
+    0))
+
+(defn marks-waiting? [(l (ptr Listener))] (-> bool) (> (.. l phrase marks) 0))
+
+;;; There is no more audio for now, so no word to wait for the end of.
+(defn flush! [(l (ptr Listener))] (-> i64)
+  (when (marks-waiting? l)
+    (cut! (mut (.phrase l)) (.. l phrase audio len) (mut (.items l)))
+    (set! (.preview-at l) -1))
+  0)
+
+;;; Whether anything spoken so far has yet to settle.
+(defn unsettled? [(l (ptr Listener))] (-> bool)
+  (or (.. l phrase voiced) (waiting? (mut (.items l))) (.showing l)))
+
+(defn preview-due? [(l (ptr Listener))] (-> bool)
+  (let [(mut ph) (mut (.phrase l))
+        n (.. ph audio len)]
+    (and (.voiced ph)
+         (not (covered? (mut ph)))
+         (or (>= n (if (< (.preview-at l) 0) FIRST-PREVIEW (+ (.preview-at l) PREVIEW-EVERY)))
+             ;; The speaker has paused, so these may well be its last words.
+             (>= n (* BLOCK (+ (.last-voice ph) TAIL-BLOCKS)))))))
+
+;;; The words of a finished phrase, in a new allocation or ITEM's own. Nil if it could not be
+;;; decoded.
+(defn settled-text [(decode (fnptr (cc/C) [(ptr f32) i64] (ptr i8))) (item Item)] (-> (ptr i8))
+  (if (= (.len (.audio item)) 0)
+      (.text item)
+      (let [text (p/call-ptr decode (.data (.audio item)) (.len (.audio item)))
+            known (!= (p/cast i64 (.text item)) 0)
+            silent (and (!= (p/cast i64 text) 0) (= (strlen text) (: 0 u64)))]
+        (cond (not known) text
+              silent (do (free text) (.text item))
+              :else (do (free (.text item)) text)))))
+
+;;; Decode the next thing due and say what came of it. At most one decode, and a preview is
+;;; always of the phrase as it stands now, so a slow machine shows fewer previews and no
+;;; backlog builds.
+(defn listen! [(l (ptr Listener))] (-> Heard)
+  (cond (waiting? (mut (.items l)))
+          (let [(mut item) (take-item! (mut (.items l)))]
+            (if (> (.mark item) 0)
+                (heard MARK (p/cast (ptr i8) 0) (.mark item))
+                (let [text (settled-text (.decode l) (load item))]
+                  (samples-free! (mut (.audio item)))
+                  (set! (.showing l) false)
+                  (heard (if (= (p/cast i64 text) 0) FAILED SETTLED) text 0))))
+        (preview-due? l)
+          (let [audio (mut (.. l phrase audio))
+                text (p/call-ptr (.decode l) (.data audio) (.len audio))]
+            (set! (.preview-at l) (.len audio))
+            (free (.. l phrase words))
+            (set! (.. l phrase words) (if (= (p/cast i64 text) 0) text (strdup text)))
+            (set! (.. l phrase words-at) (.len audio))
+            (cond (= (p/cast i64 text) 0) (heard FAILED text 0)
+                  (= (strlen text) (: 0 u64)) (do (free text) (heard NOTHING (p/cast (ptr i8) 0) 0))
+                  :else (do (set! (.showing l) true) (heard PREVIEW text 0))))
+        :else (heard NOTHING (p/cast (ptr i8) 0) 0)))
+
+;;; ---- WAV and HTTP ---------------------------------------------------------------
+
+(defn put-u32-le! [(out (ptr i8)) (at i64) (value u32)] (-> i64)
+  (for [i 0 4]
+    (set! (index out (+ at i))
+          (p/cast i8 (& (>> value (p/cast u32 (* i 8))) (: 255 u32)))))
+  0)
+
+(defn put-u16-le! [(out (ptr i8)) (at i64) (value u32)] (-> i64)
+  (for [i 0 2]
+    (set! (index out (+ at i))
+          (p/cast i8 (& (>> value (p/cast u32 (* i 8))) (: 255 u32)))))
+  0)
+
+(const WAV-HEADER 44)
+
+;;; COUNT samples as a 16-bit mono WAV in a new allocation, WAV-HEADER + 2 × COUNT long.
+(defn encode-wav [(samples (ptr f32)) (count i64)] (-> (ptr i8))
+  (let [size (+ WAV-HEADER (* 2 count))
+        out (malloc (p/cast u64 size))]
+    (memcpy out c"RIFF" (: 4 u64))
+    (put-u32-le! out 4 (p/cast u32 (- size 8)))
+    (memcpy (index out 8) c"WAVEfmt " (: 8 u64))
+    (put-u32-le! out 16 (: 16 u32))
+    (put-u16-le! out 20 (: 1 u32))
+    (put-u16-le! out 22 (: 1 u32))
+    (put-u32-le! out 24 (p/cast u32 RATE))
+    (put-u32-le! out 28 (p/cast u32 (* 2 RATE)))
+    (put-u16-le! out 32 (: 2 u32))
+    (put-u16-le! out 34 (: 16 u32))
+    (memcpy (index out 36) c"data" (: 4 u64))
+    (put-u32-le! out 40 (p/cast u32 (* 2 count)))
+    (for [i 0 count]
+      (let [sample (load (index samples i))
+            clamped
+              (cond (> sample (: 1.0 f32)) (: 1.0 f32)
+                    (< sample (: -1.0 f32)) (: -1.0 f32)
+                    :else sample)
+            value (p/cast i32 (* clamped (: 32767.0 f32)))]
+        (put-u16-le! out
+                     (+ WAV-HEADER (* 2 i))
+                     (p/cast u32 (& value (: 65535 i32))))))
+    out))
+
+;;; The body of the HTTP response in BYTES, decoded in place if chunked. BYTES must be
+;;; NUL-terminated. Nil if it isn't a complete 200 response.
+(defn http-body [(bytes (ptr i8)) (length i64) (out-length (ptr i64))]
+  (-> (ptr i8))
+  (let [end (strnstr bytes c"\r\n\r\n" (p/cast u64 length))]
+    (if (or (= (p/cast i64 end) 0)
+            (< length 12)
+            (!= (memcmp (index bytes 8) c" 200" (: 4 u64)) (: 0 i32)))
+        (p/cast (ptr i8) 0)
+        (let [body (index end 4)
+              body-at (- (p/cast i64 body) (p/cast i64 bytes))
+              chunked
+                (let [saved (load body)]
+                  (set! (index bytes body-at) (: 0 i8))
+                  (let [found (strcasestr bytes c"transfer-encoding: chunked")]
+                    (set! (index bytes body-at) saved)
+                    (!= (p/cast i64 found) 0)))]
+          (if (not chunked)
+              (do
+                (set! (index out-length 0) (- length body-at))
+                body)
+              (let [(mut from) body-at
+                    (mut to) 0
+                    (mut complete) false]
+                (loop (let [(mut rest) (zeroed (ptr i8))
+                            size
+                              (strtol (index bytes (load from))
+                                      (mut rest)
+                                      (: 16 i32))
+                            line
+                              (strnstr (load rest)
+                                       c"\r\n"
+                                       (p/cast u64
+                                               (- length
+                                                  (- (p/cast i64 (load rest))
+                                                     (p/cast i64 bytes)))))]
+                        (cond (= (p/cast i64 line) 0) (break)
+                              (= size 0) (do (set! complete true) (break))
+                              :else
+                                (let [data-at
+                                        (+ (- (p/cast i64 line)
+                                              (p/cast i64 bytes))
+                                           2)]
+                                  (if (> (+ data-at size) length)
+                                      (break)
+                                      (do
+                                        (memmove (index body (load to))
+                                                 (index bytes data-at)
+                                                 (p/cast u64 size))
+                                        (set! to (+ (load to) size))
+                                        (set! from (+ data-at size 2))))))))
+                (if (load complete)
+                    (do (set! (index out-length 0) (load to)) body)
+                    (p/cast (ptr i8) 0))))))))

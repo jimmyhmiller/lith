@@ -1,0 +1,704 @@
+(module lith.web)
+(import "lith.native" :use *)
+(import "lith.util" :as u)
+(import "lith.storage" :as store)
+(import "lith.theme" :as theme)
+(import "coil.primitive" :as p)
+(import "coil.alloc" :as alloc)
+(import "coil.cc" :as cc)
+
+;;; Real WKWebView ownership: the pane owns host/delegate/configuration. WebKit's
+;;; navigation/UI delegates are weak, so the delegate lives until teardown. Script
+;;; handlers are removed before releasing the delegate. All calls are main-thread.
+(defstruct Web
+  [(packaged bool) (chromeless bool)
+   ;; A packaged page with no address: its extension is not installed.
+   (missing bool)
+   (host (ptr i8))
+   (view (ptr i8))
+   (delegate (ptr i8))
+   (address (ptr i8))
+   (status (ptr i8))
+   (controller (ptr i8))
+   (trusted-url (ptr i8))
+   (messages (ptr i8))
+   (opens (ptr i8))
+   (downloads (ptr i8))
+   (finished i64)
+   (failed i64)
+   (width f64)
+   (height f64)])
+
+(defn key [] (-> (ptr i8))
+  (p/alloc-static i8))
+
+(defn of [(object (ptr i8))] (-> (ptr Web))
+  (p/cast (ptr Web) (objc_getAssociatedObject object (key))))
+
+(defn status! [(w (ptr Web)) (s (ptr i8))] (-> void)
+  (msg i64 (.status w) (sel c"setStringValue:") [(ptr i8)] s)
+  (do))
+
+(defn url [(w (ptr Web))] (-> (ptr i8))
+  (u/text (msg (ptr i8)
+               (msg (ptr i8) (.view w) (sel c"URL") [])
+               (sel c"absoluteString")
+               [])))
+
+(defn evaluate! [(w (ptr Web)) (script (ptr i8))] (-> void)
+  (msg i64
+       (.view w)
+       (sel c"evaluateJavaScript:completionHandler:")
+       [(ptr i8) (ptr i8)]
+       script
+       (nil))
+  (do))
+
+(defn load-url! [(w (ptr Web)) (value (ptr i8))] (-> void)
+  (let [target
+          (msg (ptr i8)
+               (class c"NSURL")
+               (sel c"URLWithString:")
+               [(ptr i8)]
+               value)
+        scheme (msg (ptr i8) target (sel c"scheme") [])]
+    (if (or (u/equal? scheme (ns c"https")) (u/equal? scheme (ns c"http")))
+        (do
+          (msg (ptr i8)
+               (.view w)
+               (sel c"loadRequest:")
+               [(ptr i8)]
+               (msg (ptr i8)
+                    (class c"NSURLRequest")
+                    (sel c"requestWithURL:")
+                    [(ptr i8)]
+                    target))
+          (status! w (ns c"Loading…")))
+        (status! w (ns c"Enter an http:// or https:// address.")))))
+
+(defn navigate [(self (ptr i8)) (cmd (ptr i8)) (sender (ptr i8))] (-> void)
+  (let [w (of self)]
+    (load-url! w (msg (ptr i8) (.address w) (sel c"stringValue") []))))
+
+(defn back [(self (ptr i8)) (cmd (ptr i8)) (sender (ptr i8))] (-> void)
+  (msg (ptr i8) (.view (of self)) (sel c"goBack") [])
+  (do))
+
+(defn forward [(self (ptr i8)) (cmd (ptr i8)) (sender (ptr i8))] (-> void)
+  (msg (ptr i8) (.view (of self)) (sel c"goForward") [])
+  (do))
+
+(defn external [(self (ptr i8)) (cmd (ptr i8)) (sender (ptr i8))] (-> void)
+  (msg i8
+       (msg (ptr i8) (class c"NSWorkspace") (sel c"sharedWorkspace") [])
+       (sel c"openURL:")
+       [(ptr i8)]
+       (msg (ptr i8) (.view (of self)) (sel c"URL") []))
+  (do))
+
+(defn apply-theme! [(w (ptr Web))] (-> void)
+  (when (!= (p/cast i64 (.trusted-url w)) 0)
+    (let [encoded (u/json (theme/current))]
+      (evaluate! w
+                 (u/append (u/append (ns c"window.lithReceiveTheme?.(") encoded)
+                           (ns c")")))
+      (release encoded))))
+
+(defn finished [(self (ptr i8))
+                (cmd (ptr i8))
+                (view (ptr i8))
+                (navigation (ptr i8))] (-> void)
+  (let [w (of self)]
+    (set! (.finished w) (+ (.finished w) 1))
+    (msg i64 (.address w) (sel c"setStringValue:") [(ptr i8)] (url w))
+    (status! w (ns c"Ready"))
+    (apply-theme! w)))
+
+(defn failure [(self (ptr i8))
+               (cmd (ptr i8))
+               (view (ptr i8))
+               (navigation (ptr i8))
+               (error (ptr i8))] (-> void)
+  (let [w (of self)]
+    (set! (.failed w) (+ (.failed w) 1))
+    (status! w (msg (ptr i8) error (sel c"localizedDescription") []))))
+
+(defn terminated [(self (ptr i8)) (cmd (ptr i8)) (view (ptr i8))] (-> void)
+  (status! (of self)
+           (ns c"Web content stopped. Reload to recover; your terminal is still running.")))
+
+;;; Load the page again. One that never loaded has no URL to reload, so its address is
+;;; tried again.
+(defn refresh! [(w (ptr Web))] (-> void)
+  (if (and (not (.packaged w))
+           (= (p/cast i64 (msg (ptr i8) (.view w) (sel c"URL") [])) 0))
+      (load-url! w (msg (ptr i8) (.address w) (sel c"stringValue") []))
+      (do (msg (ptr i8) (.view w) (sel c"reload") []) (do))))
+
+(defn reload [(self (ptr i8)) (cmd (ptr i8)) (sender (ptr i8))] (-> void)
+  (refresh! (of self)))
+
+;;; Public block ABI, used only to invoke completion handlers supplied by WebKit.
+;;; No constructed blocks, runtime internals, or private WebKit methods.
+(defstruct Block [(isa (ptr i8)) (flags i32) (reserved i32) (invoke (ptr i8))])
+
+(defn answer-policy! [(block (ptr i8)) (policy i64)] (-> void)
+  (p/call-ptr (p/cast (fnptr (cc/C) [(ptr i8) i64] void)
+                      (.invoke (p/cast (ptr Block) block)))
+              block
+              policy))
+
+(defn policy [(self (ptr i8))
+              (cmd (ptr i8))
+              (view (ptr i8))
+              (action (ptr i8))
+              (handler (ptr i8))] (-> void)
+  (let [w (of self)
+        request (msg (ptr i8) action (sel c"request") [])
+        target (msg (ptr i8) request (sel c"URL") [])
+        scheme (msg (ptr i8) target (sel c"scheme") [])
+        absolute (msg (ptr i8) target (sel c"absoluteString") [])
+        trusted (!= (p/cast i64 (.trusted-url w)) 0)
+        allowed
+          (if trusted
+              (or (u/equal? absolute (.trusted-url w))
+                  (let [frame (msg (ptr i8) action (sel c"targetFrame") [])]
+                    (and (!= (p/cast i64 frame) 0)
+                         (= (msg i8 frame (sel c"isMainFrame") []) (: 0 i8))
+                         (or (u/equal? absolute (ns c"about:srcdoc")) (u/equal? absolute (ns c"about:blank"))))))
+              (or (u/equal? scheme (ns c"http"))
+                  (u/equal? scheme (ns c"https"))
+                  (u/equal? absolute (ns c"about:blank"))))]
+    (answer-policy! handler
+                    (if allowed
+                        (if (!= (msg i8
+                                     action
+                                     (sel c"shouldPerformDownload")
+                                     [])
+                                (: 0 i8))
+                            2
+                            1)
+                        0))
+    (when (not allowed)
+      (status! w (ns c"Navigation blocked. Open external links in a browser.")))))
+
+(defn popup [(self (ptr i8))
+             (cmd (ptr i8))
+             (view (ptr i8))
+             (configuration (ptr i8))
+             (action (ptr i8))
+             (features (ptr i8))] (-> (ptr i8))
+  (let [w (of self)
+        target
+          (msg (ptr i8)
+               (msg (ptr i8) action (sel c"request") [])
+               (sel c"URL")
+               [])]
+    (when (= (p/cast i64 (.trusted-url w)) 0)
+      (store/add! (.opens w) (msg (ptr i8) target (sel c"absoluteString") []))
+      0)
+    (nil)))
+
+;;; Wraps a packaged page's console and catches its uncaught errors, sending both to Lith
+;;; as {op: "log", level, text}. At most 50 a second, so a page logging in a loop can't
+;;; crowd out its commands.
+(defn page-logging [] (-> (ptr i8))
+  c"(()=>{const post=m=>{try{window.webkit.messageHandlers.lith.postMessage(m)}catch(e){}};let count=0,since=0,reported=0;
+const where=e=>e.stack.split('\\n').filter(l=>!l.includes('user-script:')).join('\\n');
+const shown=v=>{if(typeof v==='string')return v;if(v instanceof Error)return v.stack?String(v)+'\\n'+where(v):String(v);try{const t=JSON.stringify(v);return t===undefined?String(v):t}catch(e){return String(v)}};
+const send=(level,values)=>{const now=Date.now();if(now-since>1000){since=now;count=0}if(++count>50)return;post({op:'log',level,text:values.map(shown).join(' ').slice(0,8192)})};
+for(const level of ['log','info','warn','error','debug']){const original=console[level].bind(console);console[level]=(...v)=>{original(...v);send(level==='debug'?'log':level,v)}}
+const wrap=f=>typeof f!=='function'?f:function(...a){try{return f.apply(this,a)}catch(e){reported=Date.now();send('error',['Uncaught',e]);throw e}};
+for(const name of ['setTimeout','setInterval','requestAnimationFrame','queueMicrotask']){const original=window[name];if(original)window[name]=function(f,...rest){return original.call(window,wrap(f),...rest)}}
+const add=EventTarget.prototype.addEventListener,remove=EventTarget.prototype.removeEventListener,wrapped=new WeakMap();
+const wrapper=f=>{let w=wrapped.get(f);if(!w){w=wrap(f);wrapped.set(f,w)}return w};
+EventTarget.prototype.addEventListener=function(t,f,o){return add.call(this,t,typeof f==='function'?wrapper(f):f,o)};
+EventTarget.prototype.removeEventListener=function(t,f,o){return remove.call(this,t,(typeof f==='function'&&wrapped.get(f))||f,o)};
+for(const proto of [HTMLElement.prototype,Document.prototype])for(const key of Object.getOwnPropertyNames(proto)){if(!key.startsWith('on'))continue;const d=Object.getOwnPropertyDescriptor(proto,key);if(!d||!d.set||!d.configurable)continue;Object.defineProperty(proto,key,{...d,set(f){d.set.call(this,typeof f==='function'?wrap(f):f)}})}
+add.call(window,'error',e=>{if(e.error)send('error',['Uncaught',e.error]);else if(Date.now()-reported>100)send('error',[e.message+(e.filename?' ('+e.filename+':'+e.lineno+')':' (WebKit hides where, for an error at the top level of a page loaded from a file)')])});
+add.call(window,'unhandledrejection',e=>send('error',['Unhandled promise rejection:',e.reason]));})()")
+
+(defn script-message [(self (ptr i8))
+                      (cmd (ptr i8))
+                      (controller (ptr i8))
+                      (message (ptr i8))] (-> void)
+  (let [w (of self)
+        frame (msg (ptr i8) message (sel c"frameInfo") [])
+        body (msg (ptr i8) message (sel c"body") [])
+        source
+          (msg (ptr i8)
+               (msg (ptr i8) frame (sel c"request") [])
+               (sel c"URL")
+               [])]
+    (when (and (!= (p/cast i64 (.trusted-url w)) 0)
+               (!= (msg i8 frame (sel c"isMainFrame") []) (: 0 i8))
+               (u/equal? (.trusted-url w)
+                         (msg (ptr i8) source (sel c"absoluteString") []))
+               (store/kind? body c"NSDictionary")
+               (< (store/count (.messages w)) 128))
+      (let [encoded (u/json body)]
+        (when (<= (msg u64 encoded (sel c"lengthOfBytesUsingEncoding:") [u64] 4)
+                  2097152)
+          (store/add! (.messages w) body)
+          0)
+        (release encoded)))
+    (do)))
+
+(defn answer-object! [(block (ptr i8)) (value (ptr i8))] (-> void)
+  (p/call-ptr (p/cast (fnptr (cc/C) [(ptr i8) (ptr i8)] void)
+                      (.invoke (p/cast (ptr Block) block)))
+              block
+              value))
+
+(defn dialog [(message (ptr i8)) (url (ptr i8)) (cancel bool)] (-> (ptr i8))
+  (let [a (new c"NSAlert")]
+    (msg i64 a (sel c"setMessageText:") [(ptr i8)] message)
+    (msg i64 a (sel c"setInformativeText:") [(ptr i8)] url)
+    (msg (ptr i8) a (sel c"addButtonWithTitle:") [(ptr i8)] (ns c"OK"))
+    (when cancel
+      (msg (ptr i8) a (sel c"addButtonWithTitle:") [(ptr i8)] (ns c"Cancel"))
+      0)
+    a))
+
+(defn alert [(self (ptr i8))
+             (cmd (ptr i8))
+             (view (ptr i8))
+             (message (ptr i8))
+             (frame (ptr i8))
+             (handler (ptr i8))] (-> void)
+  (let [a (dialog message (url (of self)) false)]
+    (msg i64 a (sel c"runModal") [])
+    (release a)
+    (p/call-ptr (p/cast (fnptr (cc/C) [(ptr i8)] void)
+                        (.invoke (p/cast (ptr Block) handler)))
+                handler)))
+
+(defn confirm [(self (ptr i8))
+               (cmd (ptr i8))
+               (view (ptr i8))
+               (message (ptr i8))
+               (frame (ptr i8))
+               (handler (ptr i8))] (-> void)
+  (let [a (dialog message (url (of self)) true)
+        ok (= (msg i64 a (sel c"runModal") []) 1000)]
+    (release a)
+    (p/call-ptr (p/cast (fnptr (cc/C) [(ptr i8) i8] void)
+                        (.invoke (p/cast (ptr Block) handler)))
+                handler
+                (p/cast i8 (if ok 1 0)))))
+
+(defn prompt [(self (ptr i8))
+              (cmd (ptr i8))
+              (view (ptr i8))
+              (message (ptr i8))
+              (default (ptr i8))
+              (frame (ptr i8))
+              (handler (ptr i8))] (-> void)
+  (let [a (dialog message (url (of self)) true)
+        field (new c"NSTextField")]
+    (frame! field (rect 0.0 0.0 360.0 26.0))
+    (msg i64 field (sel c"setStringValue:") [(ptr i8)] (u/text default))
+    (msg i64 a (sel c"setAccessoryView:") [(ptr i8)] field)
+    (let [ok (= (msg i64 a (sel c"runModal") []) 1000)]
+      (answer-object! handler
+                      (if ok (msg (ptr i8) field (sel c"stringValue") []) (nil))))
+    (release field)
+    (release a)
+    (do)))
+
+(defn file-picker [(self (ptr i8))
+                   (cmd (ptr i8))
+                   (view (ptr i8))
+                   (parameters (ptr i8))
+                   (frame (ptr i8))
+                   (handler (ptr i8))] (-> void)
+  (let [panel (msg (ptr i8) (class c"NSOpenPanel") (sel c"openPanel") [])]
+    (msg i64
+         panel
+         (sel c"setAllowsMultipleSelection:")
+         [i8]
+         (msg i8 parameters (sel c"allowsMultipleSelection") []))
+    (msg i64
+         panel
+         (sel c"setCanChooseDirectories:")
+         [i8]
+         (msg i8 parameters (sel c"allowsDirectories") []))
+    (answer-object! handler
+                    (if (= (msg i64 panel (sel c"runModal") []) 1)
+                        (msg (ptr i8) panel (sel c"URLs") [])
+                        (nil)))))
+
+(defn response-policy [(self (ptr i8))
+                       (cmd (ptr i8))
+                       (view (ptr i8))
+                       (response (ptr i8))
+                       (handler (ptr i8))] (-> void)
+  (answer-policy! handler
+                  (if (!= (msg i8 response (sel c"canShowMIMEType") [])
+                          (: 0 i8))
+                      1
+                      2)))
+
+(defn became-download [(self (ptr i8))
+                       (cmd (ptr i8))
+                       (view (ptr i8))
+                       (navigation (ptr i8))
+                       (download (ptr i8))] (-> void)
+  (let [w (of self)]
+    (store/add! (.downloads w) download)
+    (msg i64 download (sel c"setDelegate:") [(ptr i8)] self)
+    (status! w (ns c"Downloading…"))))
+
+(defn destination [(self (ptr i8))
+                   (cmd (ptr i8))
+                   (download (ptr i8))
+                   (response (ptr i8))
+                   (filename (ptr i8))
+                   (handler (ptr i8))] (-> void)
+  (let [panel (msg (ptr i8) (class c"NSSavePanel") (sel c"savePanel") [])]
+    (msg i64
+         panel
+         (sel c"setNameFieldStringValue:")
+         [(ptr i8)]
+         (msg (ptr i8) filename (sel c"lastPathComponent") []))
+    (answer-object! handler
+                    (if (= (msg i64 panel (sel c"runModal") []) 1)
+                        (msg (ptr i8) panel (sel c"URL") [])
+                        (nil)))))
+
+(defn download-finished [(self (ptr i8)) (cmd (ptr i8)) (download (ptr i8))]
+  (-> void)
+  (status! (of self) (ns c"Download complete"))
+  (msg i64
+       (.downloads (of self))
+       (sel c"removeObjectIdenticalTo:")
+       [(ptr i8)]
+       download)
+  (do))
+
+(defn download-failed [(self (ptr i8))
+                       (cmd (ptr i8))
+                       (download (ptr i8))
+                       (error (ptr i8))
+                       (resume (ptr i8))] (-> void)
+  (status! (of self) (msg (ptr i8) error (sel c"localizedDescription") []))
+  (msg i64
+       (.downloads (of self))
+       (sel c"removeObjectIdenticalTo:")
+       [(ptr i8)]
+       download)
+  (do))
+
+(defn delegate-class [] (-> (ptr i8))
+  (let [known (class c"LithWebDelegate")]
+    (if (!= (p/cast i64 known) 0)
+        known
+        (let [cls
+                (objc_allocateClassPair (class c"NSObject")
+                                        c"LithWebDelegate"
+                                        0)]
+          (method! cls
+                   c"navigate:"
+                   (p/cast (ptr i8) (fnptr-of navigate))
+                   c"v@:@")
+          (method! cls c"back:" (p/cast (ptr i8) (fnptr-of back)) c"v@:@")
+          (method! cls c"forward:" (p/cast (ptr i8) (fnptr-of forward)) c"v@:@")
+          (method! cls c"reload:" (p/cast (ptr i8) (fnptr-of reload)) c"v@:@")
+          (method! cls
+                   c"external:"
+                   (p/cast (ptr i8) (fnptr-of external))
+                   c"v@:@")
+          (method! cls
+                   c"webView:didFinishNavigation:"
+                   (p/cast (ptr i8) (fnptr-of finished))
+                   c"v@:@@")
+          (method! cls
+                   c"webView:didFailNavigation:withError:"
+                   (p/cast (ptr i8) (fnptr-of failure))
+                   c"v@:@@@")
+          (method! cls
+                   c"webView:didFailProvisionalNavigation:withError:"
+                   (p/cast (ptr i8) (fnptr-of failure))
+                   c"v@:@@@")
+          (method! cls
+                   c"webViewWebContentProcessDidTerminate:"
+                   (p/cast (ptr i8) (fnptr-of terminated))
+                   c"v@:@")
+          (method! cls
+                   c"webView:decidePolicyForNavigationAction:decisionHandler:"
+                   (p/cast (ptr i8) (fnptr-of policy))
+                   c"v@:@@@?")
+          (method! cls
+                   c"webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:"
+                   (p/cast (ptr i8) (fnptr-of popup))
+                   c"@@:@@@@")
+          (method! cls
+                   c"userContentController:didReceiveScriptMessage:"
+                   (p/cast (ptr i8) (fnptr-of script-message))
+                   c"v@:@@")
+          (method! cls
+                   c"webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:"
+                   (p/cast (ptr i8) (fnptr-of alert))
+                   c"v@:@@@@?")
+          (method! cls
+                   c"webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:"
+                   (p/cast (ptr i8) (fnptr-of confirm))
+                   c"v@:@@@@?")
+          (method! cls
+                   c"webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:"
+                   (p/cast (ptr i8) (fnptr-of prompt))
+                   c"v@:@@@@@?")
+          (method! cls
+                   c"webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:"
+                   (p/cast (ptr i8) (fnptr-of file-picker))
+                   c"v@:@@@@?")
+          (method! cls
+                   c"webView:decidePolicyForNavigationResponse:decisionHandler:"
+                   (p/cast (ptr i8) (fnptr-of response-policy))
+                   c"v@:@@@?")
+          (method! cls
+                   c"webView:navigationAction:didBecomeDownload:"
+                   (p/cast (ptr i8) (fnptr-of became-download))
+                   c"v@:@@@")
+          (method! cls
+                   c"webView:navigationResponse:didBecomeDownload:"
+                   (p/cast (ptr i8) (fnptr-of became-download))
+                   c"v@:@@@")
+          (method! cls
+                   c"download:decideDestinationUsingResponse:suggestedFilename:completionHandler:"
+                   (p/cast (ptr i8) (fnptr-of destination))
+                   c"v@:@@@@?")
+          (method! cls
+                   c"downloadDidFinish:"
+                   (p/cast (ptr i8) (fnptr-of download-finished))
+                   c"v@:@")
+          (method! cls
+                   c"download:didFailWithError:resumeData:"
+                   (p/cast (ptr i8) (fnptr-of download-failed))
+                   c"v@:@@@")
+          (objc_registerClassPair cls)
+          cls))))
+
+(defn resize! [(w (ptr Web)) (r Rect)] (-> void)
+  (set! (.width w) (.w r))
+  (set! (.height w) (.h r))
+  (frame! (.host w) r)
+  (let [children (msg (ptr i8) (.host w) (sel c"subviews") [])]
+    (for [i 0 (store/count children)]
+      (let [child (store/at children i)]
+        (when (!= (p/cast i64 child) (p/cast i64 (.view w)))
+          (msg i64 child (sel c"setHidden:") [i8] (p/cast i8 (if (.chromeless w) 1 0))) (do)))))
+  (frame! (.view w) (if (.chromeless w) (rect 0.0 0.0 (.w r) (.h r))
+    (rect 0.0 22.0 (.w r) (- (.h r) (if (.packaged w) 22.0 66.0)))))
+  (frame! (.address w) (rect 112.0 (- (.h r) 34.0) (- (.w r) 194.0) 24.0))
+  (frame! (.status w) (rect 12.0 2.0 (- (.w r) 24.0) 18.0))
+  ;; With no page, the status is all there is to show.
+  (when (.missing w)
+    (msg i64 (.view w) (sel c"setHidden:") [i8] (: 1 i8))
+    (msg i64 (.status w) (sel c"setHidden:") [i8] (: 0 i8))
+    (frame! (.status w) (rect 24.0 (- (/ (.h r) 2.0) 30.0) (- (.w r) 48.0) 60.0)))
+  (do))
+
+;;; TARGET is nil for a packaged page whose extension is not installed: the pane then says so.
+(defn create! [(parent (ptr i8)) (r Rect) (target (ptr i8)) (trusted bool) (panel-id (ptr i8)) (initial-update (ptr i8))]
+  (-> (ptr Web))
+  (let [w (alloc/box! (alloc/malloc-allocator) Web (zeroed Web))
+        config (new c"WKWebViewConfiguration")
+        delegate (msg (ptr i8) (delegate-class) (sel c"new") [])
+        host (view parent r)
+        controller (msg (ptr i8) config (sel c"userContentController") [])]
+    (set! (.packaged w) trusted)
+    (set! (.missing w) (and trusted (= (p/cast i64 target) 0)))
+    (set! (.chromeless w) (store/kind? panel-id c"NSString"))
+    (set! (.host w) host)
+    (set! (.delegate w) delegate)
+    (set! (.messages w) (new c"NSMutableArray"))
+    (set! (.opens w) (new c"NSMutableArray"))
+    (set! (.downloads w) (new c"NSMutableArray"))
+    (set! (.controller w) (u/retain controller))
+    (set! (.trusted-url w) (if trusted (u/retain target) (nil)))
+    (objc_setAssociatedObject delegate (key) (p/cast (ptr i8) w) 0)
+    (when (store/kind? panel-id c"NSString")
+      (let [encoded (u/json panel-id)
+            script (msg (ptr i8) (msg (ptr i8) (class c"WKUserScript") (sel c"alloc") [])
+                    (sel c"initWithSource:injectionTime:forMainFrameOnly:") [(ptr i8) i64 i8]
+                    (u/append (ns c"window.lithCanvasPaneId=") encoded) 0 (: 1 i8))]
+        (msg i64 controller (sel c"addUserScript:") [(ptr i8)] script)
+        (release script) (release encoded)))
+    (when (and trusted (!= (p/cast i64 target) 0) (!= (p/cast i64 initial-update) 0))
+      (let [encoded (u/json initial-update)
+            expected (u/json target)
+            guard (u/append (u/append (ns c"if(location.href===") expected) (ns c"&&performance.getEntriesByType('navigation')[0]?.type!=='reload')window.lithInitialPanelUpdate="))
+            script (msg (ptr i8) (msg (ptr i8) (class c"WKUserScript") (sel c"alloc") [])
+                    (sel c"initWithSource:injectionTime:forMainFrameOnly:") [(ptr i8) i64 i8]
+                    (u/append guard encoded) 0 (: 1 i8))]
+        (msg i64 controller (sel c"addUserScript:") [(ptr i8)] script)
+        (release script) (release expected) (release encoded)))
+;; A packaged page's console output and uncaught errors go to Lith's console.
+    (when trusted
+      (let [script (msg (ptr i8) (msg (ptr i8) (class c"WKUserScript") (sel c"alloc") [])
+                    (sel c"initWithSource:injectionTime:forMainFrameOnly:") [(ptr i8) i64 i8]
+                    (ns (page-logging)) 0 (: 1 i8))]
+        (msg i64 controller (sel c"addUserScript:") [(ptr i8)] script)
+        (release script)))
+    (when trusted
+      (msg i64
+           controller
+           (sel c"addScriptMessageHandler:name:")
+           [(ptr i8) (ptr i8)]
+           delegate
+           (ns c"lith"))
+      (msg i64
+           config
+           (sel c"setWebsiteDataStore:")
+           [(ptr i8)]
+           (msg (ptr i8)
+                (class c"WKWebsiteDataStore")
+                (sel c"nonPersistentDataStore")
+                [])))
+    (set! (.view w)
+          (msg (ptr i8)
+               (msg (ptr i8) (class c"WKWebView") (sel c"alloc") [])
+               (sel c"initWithFrame:configuration:")
+               [Rect (ptr i8)]
+               r
+               config))
+    (release config)
+    (when trusted (msg i64 (.view w) (sel c"setUnderPageBackgroundColor:") [(ptr i8)] (theme/color-of c"canvas")) (do))
+    (msg i64 (.view w) (sel c"setNavigationDelegate:") [(ptr i8)] delegate)
+    (msg i64 (.view w) (sel c"setUIDelegate:") [(ptr i8)] delegate)
+    (msg i64 (.view w) (sel c"setInspectable:") [i8] (: 1 i8))
+    (msg i64 (.view w) (sel c"setAllowsMagnification:") [i8] (: 1 i8))
+    (msg i64 host (sel c"addSubview:") [(ptr i8)] (.view w))
+    (let [button
+            (u/button host
+                      c"‹"
+                      (rect 6.0 (- (.h r) 35.0) 32.0 26.0)
+                      delegate
+                      c"back:"
+                      0)]
+      (msg i64 button (sel c"setAutoresizingMask:") [u64] 8))
+    (let [button
+            (u/button host
+                      c"›"
+                      (rect 40.0 (- (.h r) 35.0) 32.0 26.0)
+                      delegate
+                      c"forward:"
+                      0)]
+      (msg i64 button (sel c"setAutoresizingMask:") [u64] 8))
+    (let [button
+            (u/button host
+                      c"↻"
+                      (rect 74.0 (- (.h r) 35.0) 32.0 26.0)
+                      delegate
+                      c"reload:"
+                      0)]
+      (msg i64 button (sel c"setAutoresizingMask:") [u64] 8))
+    (let [b
+            (u/button host
+                      c"Safari ↗"
+                      (rect (- (.w r) 80.0) (- (.h r) 35.0) 76.0 26.0)
+                      delegate
+                      c"external:"
+                      0)]
+      (msg i64 b (sel c"setAutoresizingMask:") [u64] 9))
+    (set! (.address w) (u/text-field host (u/text target) r))
+    (msg i64 (.address w) (sel c"setTarget:") [(ptr i8)] delegate)
+    (msg i64 (.address w) (sel c"setAction:") [(ptr i8)] (sel c"navigate:"))
+    (set! (.status w) (label host c"Loading…" r 11.0 true))
+    (when trusted
+      (let [children (msg (ptr i8) host (sel c"subviews") [])]
+        (for [i 0 (store/count children)]
+          (let [child (store/at children i)]
+            (when (or (store/kind? child c"NSButton")
+                      (= (p/cast i64 child) (p/cast i64 (.address w))))
+              (msg i64 child (sel c"setHidden:") [i8] (: 1 i8))
+              (do))))))
+    (resize! w r)
+    (if (and trusted (!= (p/cast i64 target) 0))
+        (let [file
+                (msg (ptr i8)
+                     (class c"NSURL")
+                     (sel c"URLWithString:")
+                     [(ptr i8)]
+                     target)]
+          (msg (ptr i8)
+               (.view w)
+               (sel c"loadFileURL:allowingReadAccessToURL:")
+               [(ptr i8) (ptr i8)]
+               file
+               (msg (ptr i8) file (sel c"URLByDeletingLastPathComponent") [])))
+        (if trusted
+            (do
+              (msg i64 (.status w) (sel c"setAlignment:") [i64] 1)
+              (msg i64 (.status w) (sel c"setMaximumNumberOfLines:") [i64] 0)
+              (msg i64 (.status w) (sel c"setLineBreakMode:") [u64] 0)
+              (status! w (ns c"This pane’s extension is not installed. Install it, then choose Refresh from the pane’s menu.")))
+            (load-url! w target)))
+    w))
+
+(defn destroy! [(w (ptr Web))] (-> void)
+  (for [i 0 (store/count (.downloads w))]
+    (let [download (store/at (.downloads w) i)]
+      (msg i64 download (sel c"setDelegate:") [(ptr i8)] (nil))
+      (msg i64 download (sel c"cancel:") [(ptr i8)] (nil))))
+  (release (.downloads w))
+  (msg i64
+       (.controller w)
+       (sel c"removeScriptMessageHandlerForName:")
+       [(ptr i8)]
+       (ns c"lith"))
+  (msg i64 (.view w) (sel c"stopLoading") [])
+  (msg i64 (.view w) (sel c"setNavigationDelegate:") [(ptr i8)] (nil))
+  (msg i64 (.view w) (sel c"setUIDelegate:") [(ptr i8)] (nil))
+  (msg i64 (.host w) (sel c"removeFromSuperview") [])
+  (release (.view w))
+  (release (.delegate w))
+  (release (.controller w))
+  (release (.trusted-url w))
+  (release (.messages w))
+  (release (.opens w))
+  (alloc/destroy [Web] (alloc/malloc-allocator) w))
+
+(extern dlsym :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(defstruct FindDescriptor [(reserved u64) (size u64) (signature (ptr i8))])
+
+(defstruct FindBlock
+  [(isa (ptr i8))
+   (flags i32)
+   (reserved i32)
+   (invoke (ptr i8))
+   (descriptor (ptr FindDescriptor))])
+
+(defn find-result [(block (ptr i8)) (result (ptr i8))] (-> void)
+  (do))
+
+(defn find! [(w (ptr Web)) (text (ptr i8))] (-> void)
+  (let [descriptor (p/alloc-static FindDescriptor)
+        block (p/alloc-static FindBlock)]
+    (set! descriptor
+          (FindDescriptor
+            :reserved 0
+            :size (p/cast u64 (p/sizeof FindBlock))
+            :signature c"v@?@"))
+    (set! block
+          (FindBlock
+            :isa (dlsym (p/cast (ptr i8) -2) c"_NSConcreteGlobalBlock")
+            :flags 1342177280
+            :reserved 0
+            :invoke (p/cast (ptr i8) (fnptr-of find-result))
+            :descriptor descriptor))
+    (msg i64
+         (.view w)
+         (sel c"findString:withConfiguration:completionHandler:")
+         [(ptr i8) (ptr i8) (ptr i8)]
+         text
+         (nil)
+         (p/cast (ptr i8) block))
+    (do)))
+
+(defn reply! [(w (ptr Web)) (reply (ptr i8))] (-> void)
+  (let [encoded (u/json reply)]
+    (evaluate! w (u/append (u/append (ns c"window.lithReceiveReply?.(") encoded) (ns c")")))
+    (release encoded)))

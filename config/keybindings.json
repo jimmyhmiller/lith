@@ -1,0 +1,4 @@
+{
+  "cmd+alt+e": {"extension":"lith.editor","command":"editor.open"},
+  "cmd+alt+k": {"extension":"lith.workbench","command":"tasks.open"}
+}

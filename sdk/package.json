@@ -1,0 +1,12 @@
+{
+  "name": "@lith/sdk",
+  "version": "0.1.0",
+  "description": "TypeScript API for Lith native and packaged HTML extensions",
+  "type": "module",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./web": { "types": "./web.d.ts", "default": "./web.js" }
+  },
+  "files": ["dist", "web.js", "web.d.ts"]
+}

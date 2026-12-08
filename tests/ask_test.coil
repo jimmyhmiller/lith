@@ -1,0 +1,134 @@
+(module lith.ask-test)
+(import "lith.native" :use *)
+(import "lith.util" :as u)
+(import "lith.storage" :as store)
+(import "lith.palette" :as palette)
+(import "lith.agents" :as agents)
+(import "lith.speech" :as speech)
+(import "lith.runtime" :as runtime)
+(import "coil.primitive" :as p)
+
+(defn entry [(title (ptr i8))] (-> (ptr i8))
+  (let [d (store/dictionary)] (store/put! d c"title" (ns title)) d))
+
+(defn agent [(id (ptr i8)) (name (ptr i8)) (uses f64)] (-> (ptr i8))
+  (let [d (store/dictionary)]
+    (store/put! d c"id" (ns id)) (store/put! d c"name" (ns name))
+    (store/put! d c"program" (ns id)) (store/put! d c"command" (u/append (ns id) (ns c" {prompt}")))
+    (store/put! d c"uses" (store/number uses))
+    d))
+
+(defn two-agents [] (-> (ptr i8))
+  (let [a (store/array)] (store/add! a (agent c"claude" c"Claude" 5.0)) (store/add! a (agent c"codex" c"Codex" 2.0)) a))
+
+(defn commands [] (-> (ptr i8))
+  (let [a (store/array)]
+    (store/add! a (entry c"New terminal")) (store/add! a (entry c"Pane: Close"))
+    (store/add! a (entry c"Workspace: Toggle hidden projects"))
+    a))
+
+(defn title-at [(rows (ptr i8)) (i i64)] (-> (ptr i8)) (store/get (store/at rows i) c"title"))
+
+(deftest a-spoken-command-runs-the-command
+  (let [pool (new c"NSAutoreleasePool")]
+    (assert (u/equal? (title-at (palette/found (commands) (two-agents) (ns c"New terminal.")) 0) (ns c"New terminal")))
+    (assert (u/equal? (title-at (palette/found (commands) (two-agents) (ns c"Close pane")) 0) (ns c"Pane: Close")))
+    (release pool)))
+
+(deftest what-is-not-a-command-goes-to-the-agent
+  (let [pool (new c"NSAutoreleasePool")
+        rows (palette/found (commands) (two-agents) (ns c" Make a plugin that shows the weather. "))]
+    (assert (= (store/count rows) 2))
+    (assert (u/equal? (title-at rows 0) (ns c"Ask Claude: Make a plugin that shows the weather.")))
+    (assert (u/equal? (store/get (store/at rows 0) c"prompt") (ns c"Make a plugin that shows the weather.")))
+    (assert (u/equal? (store/get (store/at rows 1) c"agent") (ns c"codex")))
+    (release pool)))
+
+(deftest a-sentence-beats-a-command-that-only-has-its-letters
+  (let [pool (new c"NSAutoreleasePool")
+        ;; These letters are in "Workspace: Toggle hidden projects" in order.
+        rows (palette/found (commands) (two-agents) (ns c"o hid p"))
+        short (palette/found (commands) (two-agents) (ns c"wktog"))]
+    (assert (u/equal? (store/get (store/at rows 0) c"agent") (ns c"claude")))
+    (assert (u/equal? (title-at rows 1) (ns c"Workspace: Toggle hidden projects")))
+    (assert (u/equal? (title-at short 0) (ns c"Workspace: Toggle hidden projects")))
+    (release pool)))
+
+(deftest nothing-typed-offers-every-command-and-no-agent
+  (let [pool (new c"NSAutoreleasePool")]
+    (assert (= (store/count (palette/found (commands) (two-agents) (ns c""))) 3))
+    (assert (= (store/count (palette/found (commands) (nil) (ns c"zzz"))) 0))
+    (release pool)))
+
+(deftest the-most-used-agent-is-first-unless-one-is-chosen
+  (let [pool (new c"NSAutoreleasePool") all (store/array)]
+    (store/add! all (agent c"gemini" c"Gemini" 0.0)) (store/add! all (agent c"codex" c"Codex" 2.0))
+    (store/add! all (agent c"claude" c"Claude" 5.0))
+    (assert (u/equal? (store/get (store/at (agents/ranked all (nil)) 0) c"id") (ns c"claude")))
+    (assert (u/equal? (store/get (store/at (agents/ranked all (nil)) 2) c"id") (ns c"gemini")))
+    (assert (u/equal? (store/get (store/at (agents/ranked all (ns c"gemini")) 0) c"id") (ns c"gemini")))
+    (assert (u/equal? (store/get (store/at (agents/ranked all (ns c"gone")) 0) c"id") (ns c"claude")))
+    (assert (= (store/count all) 3))
+    (release pool)))
+
+(deftest own-agents-replace-built-in-ones
+  (let [pool (new c"NSAutoreleasePool") own (store/array)]
+    (store/add! own (agent c"codex" c"My Codex" 0.0)) (store/add! own (entry c"not an agent"))
+    (let [all (agents/combined own (two-agents))]
+      (assert (= (store/count all) 2))
+      (assert (u/equal? (store/get (agents/find all (ns c"codex")) c"name") (ns c"My Codex"))))
+    (release pool)))
+
+(deftest use-is-counted-from-seconds-or-milliseconds
+  (let [pool (new c"NSAutoreleasePool")
+        lines (msg (ptr i8) (ns c"{\"ts\":1000000}\n{\"ts\":2000000000}\nsplit\"}\n{\"ts\":2000000000000}\n[1]\n{\"ts\":\"soon\"}\n")
+                   (sel c"componentsSeparatedByString:") [(ptr i8)] (ns c"\n"))]
+    (assert (= (agents/uses-since lines c"ts" 1900000000.0) 2))
+    (release pool)))
+
+;;; What SHELL makes of TEXT quoted for it.
+(defn through-shell [(shell (ptr i8)) (text (ptr i8))] (-> (ptr i8))
+  (let [task (new c"NSTask") pipe (msg (ptr i8) (class c"NSPipe") (sel c"pipe") [])
+        fish (u/equal? (msg (ptr i8) (ns shell) (sel c"lastPathComponent") []) (ns c"fish"))
+        args (store/array)
+        script (runtime/join (ns c"/tmp") (utf8 (msg (ptr i8) (msg (ptr i8) (class c"NSUUID") (sel c"UUID") []) (sel c"UUIDString") [])))]
+    ;; From a file, because NSTask decomposes accented characters in arguments.
+    (store/add! args script)
+    (msg i8 (u/append (ns c"printf %s ") (agents/quoted text fish)) (sel c"writeToFile:atomically:encoding:error:")
+         [(ptr i8) i8 u64 (ptr i8)] script (: 1 i8) 4 (nil))
+    (msg i64 task (sel c"setLaunchPath:") [(ptr i8)] (ns shell))
+    (msg i64 task (sel c"setArguments:") [(ptr i8)] args)
+    (msg i64 task (sel c"setStandardOutput:") [(ptr i8)] pipe)
+    (msg i64 task (sel c"launch") [])
+    (let [data (msg (ptr i8) (msg (ptr i8) pipe (sel c"fileHandleForReading") []) (sel c"readDataToEndOfFile") [])]
+      (msg i64 task (sel c"waitUntilExit") [])
+      (runtime/remove! script)
+      (msg (ptr i8) (msg (ptr i8) (class c"NSString") (sel c"alloc") []) (sel c"initWithData:encoding:") [(ptr i8) u64] data 4))))
+
+(deftest what-is-asked-reaches-the-agent-exactly
+  (let [pool (new c"NSAutoreleasePool")
+        asked (ns c"don't $(touch /tmp/no) `id` \"say\" \\ \\\\n 'it' !! ; {guide} ünï\nnew line")
+        shells [c"/bin/sh" c"/bin/zsh" c"/bin/bash" c"/opt/homebrew/bin/fish"]]
+    (for [i 0 4]
+      (when (runtime/exists? (ns (get shells i)))
+        (assert (u/equal? (through-shell (get shells i) asked) asked))))
+    (release pool)))
+
+(deftest a-command-is-filled-in-once
+  (let [pool (new c"NSAutoreleasePool") values (store/dictionary)]
+    (store/put! values c"prompt" (ns c"use {guide} and {x}")) (store/put! values c"guide" (ns c"/g"))
+    (assert (u/equal? (agents/filled (ns c"a {guide} {other} {prompt} {") values false)
+                      (ns c"a '/g' {other} 'use {guide} and {x}' {")))
+    (release pool)))
+
+(deftest keys-wait-for-the-words-before-them
+  ;; Return waits for words still being worked out. A letter only for words on show.
+  (assert (speech/must-wait? false false true))
+  (assert (not (speech/must-wait? true false true)))
+  (assert (speech/must-wait? true true true))
+  (assert (not (speech/must-wait? false false false)))
+  (let [pool (new c"NSAutoreleasePool")]
+    (assert (speech/character-key? (ns c"a") (: 0 u64)))
+    (assert (not (speech/character-key? (ns c"\r") (: 0 u64))))
+    (assert (not (speech/character-key? (ns c"c") (: 262144 u64))))
+    (release pool)))

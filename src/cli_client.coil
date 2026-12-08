@@ -1,0 +1,58 @@
+;;; One request to the running Lith and its one reply, for the command line.
+(module lith.cli-client)
+(import "lith.native" :use *)
+(import "lith.util" :as u)
+(import "lith.paths" :as paths)
+(import "lith.runtime" :as runtime)
+(import "lith.session.transport" :as transport)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern memchr :cc (cc/C) [(ptr i8) i32 u64] (-> (ptr i8)))
+
+;;; A connection to the running Lith's control socket, or a negative number.
+(defn connect [] (-> i32)
+  (transport/session-connect (utf8 (runtime/join (paths/root) c"control/socket"))))
+
+(defn send-line! [(fd i32) (request (ptr i8))] (-> bool)
+  (let [encoded (u/json request)
+        bytes (utf8 (u/append encoded (ns c"\n")))
+        length (p/cast i64 (strlen bytes))
+        (mut sent) 0
+        (mut ok) true]
+    (while (and (load ok) (< (load sent) length))
+      (let [n (transport/send fd (index bytes (load sent)) (p/cast isize (- length (load sent))) 0)]
+        (if (> n 0)
+            (set! sent (+ (load sent) (p/cast i64 n)))
+            (set! ok false))))
+    (release encoded)
+    (load ok)))
+
+;;; Send REQUEST on FD, close it, and return the reply's line (autoreleased), or nil if no
+;;; whole reply of at most 1 MiB came within SECONDS.
+(defn exchange! [(fd i32) (request (ptr i8)) (seconds f64)] (-> (ptr i8))
+  (let [output (new c"NSMutableData")
+        buffer (p/alloc-static (array i8 8192))
+        (mut done) false
+        (mut ok) (send-line! fd request)
+        deadline (+ (CACurrentMediaTime) seconds)]
+    (while (and (load ok) (not (load done)) (< (CACurrentMediaTime) deadline))
+      (when (> (transport/session-readable fd 100) 0)
+        (let [n (transport/recv fd (p/cast (ptr i8) buffer) 8192 0)]
+          (if (> n 0)
+              (do
+                (msg i64 output (sel c"appendBytes:length:") [(ptr i8) u64]
+                     (p/cast (ptr i8) buffer) (p/cast u64 n))
+                (when (!= (p/cast i64 (memchr (p/cast (ptr i8) buffer) 10 (p/cast u64 n))) 0)
+                  (set! done true))
+                (when (> (msg u64 output (sel c"length") []) 1048576) (set! ok false)))
+              (set! ok false)))))
+    (transport/close fd)
+    (let [text (if (and (load ok) (load done))
+                   (msg (ptr i8)
+                        (msg (ptr i8) (msg (ptr i8) (class c"NSString") (sel c"alloc") [])
+                             (sel c"initWithData:encoding:") [(ptr i8) u64] output 4)
+                        (sel c"autorelease") [])
+                   (nil))]
+      (release output)
+      text)))

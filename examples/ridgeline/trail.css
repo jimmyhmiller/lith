@@ -1,0 +1,22 @@
+:root {
+  --forest: #254d40;
+  --paper: #f6f3e9;
+  --marker: #a14320;
+}
+* { box-sizing: border-box }
+body { margin: 0; color: var(--forest); background: var(--paper); font: 15px system-ui }
+main { max-width: 760px; margin: auto; padding: 28px }
+header, li, nav { display: flex; align-items: center; gap: 12px }
+header { justify-content: space-between; font-weight: 750; letter-spacing: .12em; border-bottom: 1px solid #a2b0a1; padding-bottom: 12px }
+header span, small { font: 12px ui-monospace, monospace }
+h1 { font: 56px Georgia, serif; letter-spacing: -.055em; margin: 14px 0 0 }
+.sub { margin: 3px 0 14px }
+svg { width: 100%; background: #e1e7d9; display: block; border-radius: 5px }
+nav { margin: 16px 0; gap: 5px }
+button { font: inherit; color: inherit; padding: 5px 10px; background: transparent; border: 1px solid #adb8aa; border-radius: 20px; cursor: pointer }
+button[aria-pressed=true] { color: white; background: var(--forest) }
+ul { padding: 0; margin: 0 }
+li { border-top: 1px solid #c6cebf; padding: 9px 0 }
+li[hidden] { display: none }
+em { margin-left: auto; font-size: 13px; font-style: normal }
+li[data-state=Advisory] em { color: var(--marker) }

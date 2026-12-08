@@ -1,0 +1,29 @@
+body{font:1rem/1.4 var(--lith-font-ui,-apple-system,BlinkMacSystemFont,sans-serif)}main{padding:10px 15px 14px}:is(pre,code,textarea,.cm-content,.cm-line){font:0.95rem/1.5 var(--lith-font-mono,ui-monospace,Menlo,monospace)}button,select,summary{font:inherit}button,select{border:0;border-radius:5px;color:inherit;background:color-mix(in srgb,currentColor 7%,transparent);padding:5px 9px;margin:0 5px 6px 0}button:hover{background:color-mix(in srgb,var(--accent) 18%,transparent)}button.primary{color:var(--lith-canvas);background:var(--accent);font-weight:600}button.cancel:disabled{visibility:hidden}select{max-width:75%}summary,small{color:var(--lith-muted);font-size:.9rem}summary{cursor:pointer;padding:5px 0}strong{display:block;font-weight:550}section+section{border-top:1px solid color-mix(in srgb,currentColor 12%,transparent);margin-top:10px;padding-top:9px}.metric{font:500 1.45rem/1.3 var(--lith-font-mono,ui-monospace,Menlo,monospace);font-variant-numeric:tabular-nums}.metric small{font:normal .85rem var(--lith-font-ui,-apple-system,sans-serif)}.samples{display:flex;align-items:flex-end;gap:3px;height:30px;margin-top:2px}.samples i{flex:1;background:var(--accent);border-radius:1px}section:nth-child(2n) .samples i{background:var(--keyword)}.case-list code{display:block;color:var(--string);white-space:pre;overflow-x:auto;margin:2px 0 10px}.case-list{margin-top:6px}.cm-editor{margin:4px 0 8px}textarea{width:100%;min-height:5em;resize:vertical;background:transparent;border:0;color:inherit}body[data-key=routes] button{display:block;text-align:left;width:100%;margin:0;background:none;border-radius:0;border-bottom:1px solid color-mix(in srgb,currentColor 9%,transparent);font-family:var(--lith-font-mono,ui-monospace,Menlo,monospace)}body[data-key=routes] button:hover{background:color-mix(in srgb,var(--accent) 10%,transparent)}iframe{border:0;background:Canvas;height:65vh}pre{overflow-wrap:anywhere}output:not(:empty){color:var(--lith-muted);padding:4px 15px}
+body:is([data-key=handler],[data-key=source],[data-key=template],[data-key=base]){
+  height:100vh;display:flex;flex-direction:column;
+}
+body:is([data-key=handler],[data-key=source],[data-key=template],[data-key=base]) main{
+  display:flex;flex:1;flex-direction:column;min-height:0;padding:0 12px;
+}
+.source-body{flex:1;min-height:0}
+.source-body .cm-editor{height:100%;margin:0}
+.source-body .cm-scroller{overflow:auto;scrollbar-gutter:stable;padding:2px 0 8px}
+body[data-key=response] pre{padding:8px 10px}
+.source-toolbar{flex:none;display:flex;align-items:center;justify-content:space-between;min-height:24px;gap:8px}
+.save-source{visibility:hidden;font-size:.83rem;padding:2px 7px;margin:0}.editing .save-source{visibility:visible}
+select{font:0.84rem var(--lith-font-mono,ui-monospace,Menlo,monospace);color:var(--lith-muted);background:transparent;margin:0;padding:0}
+body[data-key=response] main{padding:0;display:flex;flex-direction:column;min-height:100vh}
+body[data-key=response] iframe{order:-1;flex:1;min-height:calc(100vh - 34px);background:var(--part)}
+.response-meta{padding:2px 10px;background:var(--lith-routeSurface)}
+body[data-key=routes] main{padding:0 8px}body[data-key=routes] button{font-size:.85rem;padding:5px 3px}
+body[data-key=routes] button[aria-pressed=true]{color:var(--accent);background:color-mix(in srgb,var(--accent) 9%,transparent)}
+body[data-key=response] table{border-collapse:collapse;width:100%;font:inherit}
+body[data-key=response] :is(td,th){text-align:left;padding:6px 10px;border-bottom:1px solid color-mix(in srgb,currentColor 12%,transparent)}
+select.single{appearance:none;pointer-events:none}
+.request-line{display:flex;align-items:center;gap:8px;margin-bottom:6px}.request-line select{color:var(--accent);font-weight:600}.request-line input{min-width:0;flex:1;background:transparent;color:inherit;border:0;font:1rem var(--lith-font-mono,ui-monospace,Menlo,monospace)}
+
+
+body[data-key=response] main{position:relative}.response-content{display:flex;flex-direction:column;min-height:100vh}.response-content+.response-content{margin:0;padding:0;border:0}.response-pending{position:absolute;inset:0;visibility:hidden;pointer-events:none}
+.source-measure{position:absolute;visibility:hidden;pointer-events:none;left:0;top:0}
+.source-measure .cm-editor{margin:0}
+.source-measure .cm-scroller{overflow:auto;scrollbar-gutter:stable}

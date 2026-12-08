@@ -1,0 +1,177 @@
+(module lith.validation)
+(import "lith.native" :use *)
+(import "lith.storage" :as store)
+(import "lith.sessions" :as sessions)
+(import "coil.primitive" :as p)
+
+(defn string? [(d (ptr i8)) (key (ptr i8))] (-> bool)
+  (let [v (store/get d key)]
+    (and (store/kind? v c"NSString") (<= (msg u64 v (sel c"length") []) 262144))))
+
+(defn integer? [(d (ptr i8)) (key (ptr i8)) (low f64) (high f64)] (-> bool)
+  (let [v (store/value d key)]
+    (and (store/numeric? d key)
+         (>= v low)
+         (<= v high)
+         (= v (p/cast f64 (p/cast i64 v))))))
+
+(defn panes-valid? [(panes (ptr i8)) (key (ptr i8)) (owners i64)] (-> bool)
+  (let [ids (new c"NSMutableSet")
+        (mut ok) (and (store/kind? panes c"NSArray") (<= (store/count panes) 1024))]
+    (for [i 0 (store/count panes)]
+      (let [d (store/at panes i)
+            id (store/get d c"id")]
+        (when (not (and (sessions/valid-id? id)
+                        (string? d c"title")
+                        (string? d c"target")
+                        (integer? d c"kind" 0.0 4.0)
+                        (integer? d key 0.0 (p/cast f64 (- owners 1)))
+                        (store/numeric? d c"x")
+                        (store/numeric? d c"y")
+                        (>= (store/value d c"x") 0.0)
+                        (<= (store/value d c"x") 10000000.0)
+                        (>= (store/value d c"y") 0.0)
+                        (<= (store/value d c"y") 10000000.0)
+                        (>= (store/value d c"w") (if (>= (store/value d c"kind") 3.0) 180.0 340.0))
+                        (> (store/value d c"w") 0.0)
+                        (>= (store/value d c"h") (if (>= (store/value d c"kind") 3.0) 80.0 240.0))
+                        (> (store/value d c"h") 0.0)))
+          (set! ok false))
+        (when (store/flag? d c"pinned")
+          (when (not (and (store/numeric? d c"pinX") (store/numeric? d c"pinY")
+                         (>= (store/value d c"pinX") -10000000.0) (<= (store/value d c"pinX") 10000000.0)
+                         (>= (store/value d c"pinY") -10000000.0) (<= (store/value d c"pinY") 10000000.0)
+                         (>= (store/value d c"pinZoom") 0.1) (<= (store/value d c"pinZoom") 4.0))) (set! ok false)))
+        (when (sessions/valid-id? id)
+          (when (!= (msg i8 ids (sel c"containsObject:") [(ptr i8)] id)
+                    (: 0 i8))
+            (set! ok false))
+          (msg i64 ids (sel c"addObject:") [(ptr i8)] id)
+          (do))))
+    (release ids)
+    (load ok)))
+
+;;; Up to 128 entries, each with a name and a directory.
+(defn folder-entries-valid? [(folders (ptr i8))] (-> bool)
+  (let [(mut ok) (and (store/kind? folders c"NSArray")
+                      (<= (store/count folders) 128))]
+    (for [i 0 (store/count folders)]
+      (let [d (store/at folders i)]
+        (when (not (and (string? d c"name") (string? d c"directory")))
+          (set! ok false))))
+    (load ok)))
+
+(defn folders-valid? [(folders (ptr i8))] (-> bool)
+  (and (folder-entries-valid? folders) (> (store/count folders) 0)))
+
+;;; Version 1: each "workspace" was a folder that owned a canvas.
+(defn valid-v1? [(saved (ptr i8))] (-> bool)
+  (let [spaces (store/get saved c"workspaces")]
+    (and (= (store/value saved c"version") 1.0)
+         (folders-valid? spaces)
+         (integer? saved c"selected" 0.0 (p/cast f64 (- (store/count spaces) 1)))
+         (panes-valid? (store/get saved c"panes") c"workspace" (store/count spaces)))))
+
+;;; Version 2: projects own folders and canvases; workspaces are named views over all
+;;; projects that hide projects by id and remember the project last active in them.
+(defn valid-v2? [(saved (ptr i8))] (-> bool)
+  (let [projects (store/get saved c"projects")
+        spaces (store/get saved c"workspaces")
+        ids (new c"NSMutableSet")
+        (mut ok)
+          (and (= (store/value saved c"version") 2.0)
+               (folders-valid? projects)
+               (store/kind? spaces c"NSArray")
+               (> (store/count spaces) 0)
+               (<= (store/count spaces) 64)
+               (integer? saved c"selected" 0.0 (p/cast f64 (- (store/count projects) 1)))
+               (integer? saved c"workspace" 0.0 (p/cast f64 (- (store/count spaces) 1)))
+               (panes-valid? (store/get saved c"panes") c"project" (store/count projects)))]
+    (for [i 0 (store/count projects)]
+      (let [id (store/get (store/at projects i) c"id")]
+        (if (and (string? (store/at projects i) c"id")
+                 (= (msg i8 ids (sel c"containsObject:") [(ptr i8)] id) (: 0 i8)))
+            (do (msg i64 ids (sel c"addObject:") [(ptr i8)] id) (do))
+            (set! ok false))))
+    (for [i 0 (store/count spaces)]
+      (let [space (store/at spaces i)
+            hidden (store/get space c"hidden")
+            active (store/get space c"active")]
+        (when (not (and (string? space c"name")
+                        (store/kind? hidden c"NSArray")
+                        (or (= (p/cast i64 active) 0)
+                            (!= (msg i8 ids (sel c"containsObject:") [(ptr i8)] active) (: 0 i8)))))
+          (set! ok false))
+        (when (store/kind? hidden c"NSArray")
+          (for [j 0 (store/count hidden)]
+            (when (= (msg i8 ids (sel c"containsObject:") [(ptr i8)] (store/at hidden j)) (: 0 i8))
+              (set! ok false))))))
+    (release ids)
+    (load ok)))
+
+(defn same? [(a (ptr i8)) (b (ptr i8))] (-> bool)
+  (and (!= (p/cast i64 a) 0) (!= (msg i8 a (sel c"isEqual:") [(ptr i8)] b) (: 0 i8))))
+
+(defn contains? [(set (ptr i8)) (value (ptr i8))] (-> bool)
+  (!= (msg i8 set (sel c"containsObject:") [(ptr i8)] value) (: 0 i8)))
+
+;;; The project with ID exists and belongs to SPACE.
+(defn owned-by? [(projects (ptr i8)) (space (ptr i8)) (id (ptr i8))] (-> bool)
+  (let [(mut yes) false]
+    (for [i 0 (store/count projects)]
+      (let [project (store/at projects i)]
+        (when (and (same? (store/get project c"id") id)
+                   (same? (store/get project c"workspace") (store/get space c"id")))
+          (set! yes true))))
+    (load yes)))
+
+;;; Version 3: each workspace has an id and owns the projects naming it. A workspace
+;;; hides and remembers only its own projects, and may own none. The selected project
+;;; is -1 (none) or one the selected workspace owns.
+(defn valid-v3? [(saved (ptr i8))] (-> bool)
+  (let [projects (store/get saved c"projects")
+        spaces (store/get saved c"workspaces")
+        space-ids (new c"NSMutableSet")
+        project-ids (new c"NSMutableSet")
+        (mut ok)
+          (and (= (store/value saved c"version") 3.0)
+               (folder-entries-valid? projects)
+               (store/kind? spaces c"NSArray")
+               (> (store/count spaces) 0)
+               (<= (store/count spaces) 64)
+               (integer? saved c"selected" -1.0 (p/cast f64 (- (store/count projects) 1)))
+               (integer? saved c"workspace" 0.0 (p/cast f64 (- (store/count spaces) 1)))
+               (panes-valid? (store/get saved c"panes") c"project" (store/count projects)))]
+    (when (load ok)
+      (for [i 0 (store/count spaces)]
+        (let [space (store/at spaces i) id (store/get space c"id")]
+          (if (and (string? space c"id") (string? space c"name") (not (contains? space-ids id)))
+              (do (msg i64 space-ids (sel c"addObject:") [(ptr i8)] id) (do))
+              (set! ok false))))
+      (for [i 0 (store/count projects)]
+        (let [project (store/at projects i) id (store/get project c"id")]
+          (if (and (string? project c"id") (not (contains? project-ids id))
+                   (string? project c"workspace") (contains? space-ids (store/get project c"workspace")))
+              (do (msg i64 project-ids (sel c"addObject:") [(ptr i8)] id) (do))
+              (set! ok false)))))
+    (when (load ok)
+      (for [i 0 (store/count spaces)]
+        (let [space (store/at spaces i)
+              hidden (store/get space c"hidden")
+              active (store/get space c"active")]
+          (when (not (and (store/kind? hidden c"NSArray")
+                          (or (= (p/cast i64 active) 0) (owned-by? projects space active))))
+            (set! ok false))
+          (when (store/kind? hidden c"NSArray")
+            (for [j 0 (store/count hidden)]
+              (when (not (owned-by? projects space (store/at hidden j))) (set! ok false))))))
+      (let [selected (p/cast i64 (store/value saved c"selected"))
+            space (store/at spaces (p/cast i64 (store/value saved c"workspace")))]
+        (when (and (>= selected 0)
+                   (not (owned-by? projects space (store/get (store/at projects selected) c"id"))))
+          (set! ok false))))
+    (release space-ids) (release project-ids)
+    (load ok)))
+
+(defn valid? [(saved (ptr i8))] (-> bool)
+  (valid-v3? saved))

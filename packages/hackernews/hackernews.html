@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hacker News</title>
+<style>
+:root{color-scheme:light dark}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%}
+body{font:13px/1.35 var(--lith-font-ui,-apple-system,BlinkMacSystemFont,sans-serif);color:var(--lith-text);background:var(--lith-surface)}
+header{position:sticky;top:0;z-index:1;display:flex;align-items:center;gap:8px;padding:10px 12px 8px;background:var(--lith-surface);border-bottom:1px solid var(--lith-border)}
+.mark{flex:none;width:20px;height:20px;border-radius:5px;display:grid;place-items:center;font-weight:700;font-size:12px;color:var(--lith-surface);background:var(--lith-accent)}
+nav{display:flex;gap:2px;flex:1;min-width:0;overflow-x:auto;scrollbar-width:none}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+.tab{padding:3px 8px;border-radius:6px;color:var(--lith-muted);white-space:nowrap}
+.tab:hover{color:var(--lith-text);background:var(--lith-canvas)}
+.tab.current{color:var(--lith-text);background:var(--lith-canvas);font-weight:600}
+#refresh{flex:none;width:26px;height:26px;border-radius:6px;color:var(--lith-muted);font-size:15px}
+#refresh:hover{color:var(--lith-text);background:var(--lith-canvas)}
+#refresh:disabled{cursor:default}
+#refresh.spinning span{display:inline-block;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+#status{margin:0;padding:6px 14px 0;min-height:22px;font-size:11px;color:var(--lith-muted)}
+#status.error{color:var(--lith-accent)}
+ol{list-style:none;margin:0;padding:2px 6px 4px}
+.story{display:flex;gap:8px;padding:6px 8px;border-radius:8px}
+.story:hover{background:var(--lith-canvas)}
+.rank{flex:none;min-width:2.2em;text-align:right;color:var(--lith-muted);font-variant-numeric:tabular-nums;padding-top:1px}
+.body{min-width:0}
+.headline{display:flex;flex-wrap:wrap;align-items:baseline;column-gap:6px}
+a{color:inherit;text-decoration:none}
+.title{font-size:14px;font-weight:500}
+.title:hover{text-decoration:underline}
+.visited .title{color:var(--lith-muted)}
+.domain{font-size:11px;color:var(--lith-muted)}
+.meta{margin-top:2px;font-size:11px;color:var(--lith-muted);display:flex;flex-wrap:wrap;gap:4px}
+.comments:hover{color:var(--lith-text);text-decoration:underline}
+#more{display:block;margin:4px auto 16px;padding:5px 16px;border-radius:7px;border:1px solid var(--lith-border);color:var(--lith-muted)}
+#more:hover{color:var(--lith-text);background:var(--lith-canvas)}
+#more:disabled{opacity:.5;cursor:default}
+</style>
+<header>
+  <span class="mark" aria-hidden="true">Y</span>
+  <nav id="tabs" aria-label="Feeds"></nav>
+  <button id="refresh" title="Refresh" aria-label="Refresh"><span>↻</span></button>
+</header>
+<p id="status" role="status"></p>
+<ol id="stories"></ol>
+<button id="more" hidden>More</button>
+<script src="web.js"></script>
+<script src="page.js"></script>
+</html>

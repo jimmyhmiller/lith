@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Themes</title>
+<style>
+:root{color-scheme:light dark}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%}
+body{font:13px/1.4 var(--lith-font-ui,-apple-system,BlinkMacSystemFont,sans-serif);color:var(--lith-text);background:var(--lith-surface);padding:18px 18px 24px}
+header{display:flex;align-items:baseline;gap:12px;margin:0 2px 16px}
+h1{font-size:20px;margin:0;letter-spacing:-.3px}
+header p{margin:0;color:var(--lith-muted);flex:1}
+kbd{font:11px var(--lith-font-mono,ui-monospace,Menlo,monospace);padding:1px 5px;border-radius:4px;background:var(--lith-canvas);border:1px solid var(--lith-border)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:14px}
+.card{all:unset;display:block;cursor:pointer;border-radius:12px;padding:6px;outline:2px solid transparent;outline-offset:1px;transition:outline-color .12s,transform .12s}
+.card:hover{transform:translateY(-2px)}
+.card:focus-visible{outline-color:var(--lith-muted)}
+.card.current{outline-color:var(--lith-accent)}
+.preview{position:relative;aspect-ratio:16/10;border-radius:8px;overflow:hidden;box-shadow:0 1px 3px #0003,0 6px 18px #0002}
+.side{position:absolute;inset:0 auto 0 0;width:27%;padding:12% 6% 0}
+.row{height:7%;border-radius:2px;margin-bottom:9%;opacity:.55}
+.row.sel{opacity:1;position:relative}
+.row.sel::before{content:"";position:absolute;left:-14%;top:15%;bottom:15%;width:6%;border-radius:2px;background:var(--a)}
+.pane{position:absolute;left:33%;right:7%;top:12%;bottom:11%;overflow:hidden;display:flex;flex-direction:column}
+.bar{height:19%;display:flex;align-items:center;gap:5%;padding:0 7%}
+.bar i{display:block;height:28%;border-radius:2px}
+.term{flex:1;padding:6% 7%;display:flex;flex-direction:column;gap:9%;font:8px/1 var(--lith-font-mono,ui-monospace,monospace)}
+.term i{display:block;height:7px;border-radius:2px}
+.cursor{width:6px;height:9px}
+.meta{display:flex;align-items:center;gap:6px;padding:8px 3px 1px}
+.name{font-size:14px;font-weight:600;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pill{font-size:10px;padding:1px 6px;border-radius:10px;color:var(--lith-muted);border:1px solid var(--lith-border)}
+.current .pill.active{color:var(--lith-surface);background:var(--lith-accent);border-color:transparent}
+.empty{color:var(--lith-muted);padding:40px 0;text-align:center}
+</style>
+<header>
+  <h1>Themes</h1>
+  <p id="status">Loading…</p>
+  <span><kbd>←</kbd> <kbd>→</kbd> or <kbd>1</kbd>–<kbd>9</kbd></span>
+</header>
+<main class="grid" id="grid"></main>
+<script src="web.js"></script>
+<script>
+(() => {
+ let themes = [], currentId = null;
+ const grid = document.getElementById('grid'), status = document.getElementById('status');
+ const el = (tag, cls, style) => { const e = document.createElement(tag); if (cls) e.className = cls; if (style) Object.assign(e.style, style); return e; };
+ const pick = (t, key, fallback) => (t.colors && t.colors[key]) || fallback;
+
+ function preview(t) {
+  const c = k => pick(t, k, ''), m = t.metrics || {}, pal = t.terminalPalette || [];
+  const sidebar = c('sidebar'), paneHeader = pick(t, 'paneHeader', sidebar), selection = pick(t, 'selection', c('border'));
+  const box = el('div', 'preview', {background: c('canvas'), '--a': c('accent')});
+  const side = el('div', 'side', {background: sidebar});
+  for (let i = 0; i < 4; i++) side.append(el('div', i === 1 ? 'row sel' : 'row', {background: i === 1 ? selection : c('muted'), width: (78 - i * 9) + '%'}));
+  const radius = (m.paneCornerRadius ?? 10) * .45, border = m.paneBorderWidth ?? 1;
+  const pane = el('div', 'pane', {background: c('surface'), borderRadius: radius + 'px', border: border ? `${Math.max(1, border * .6)}px solid ${c('border')}` : 'none'});
+  const bar = el('div', 'bar', {background: pick(t, 'paneHeaderActive', paneHeader), height: ((m.paneHeaderHeight ?? 36) / 36 * 19) + '%'});
+  bar.append(el('i', '', {width: '9%', aspectRatio: '1', height: 'auto', borderRadius: '50%', background: c('accent')}), el('i', '', {width: '42%', background: c('text'), opacity: .8}));
+  const term = el('div', 'term', {background: c('terminalBackground')});
+  [[2, 58], [4, 40], [5, 70], [3, 30]].forEach(([n, w], i) => {
+   const line = el('div', '', {display: 'flex', gap: '6%', alignItems: 'center'});
+   line.append(el('i', '', {width: '14%', background: pal[n] || c('terminalForeground')}), el('i', '', {width: w * .6 + '%', background: c('terminalForeground'), opacity: .75}));
+   if (i === 3) line.append(el('i', 'cursor', {background: c('terminalCursor')}));
+   term.append(line);
+  });
+  pane.append(bar, term); box.append(side, pane);
+  return box;
+ }
+
+ function render() {
+  grid.replaceChildren();
+  if (!themes.length) { grid.append(Object.assign(el('div', 'empty'), {textContent: 'No themes found in the themes folder.'})); return; }
+  themes.forEach((t, i) => {
+   const card = el('button', t.id === currentId ? 'card current' : 'card');
+   card.title = `${t.id} — ${t.file}`;
+   card.onclick = () => choose(i);
+   const meta = el('div', 'meta');
+   const name = el('span', 'name', {fontFamily: t.fonts?.ui?.family ? `"${t.fonts.ui.family}", var(--lith-font-ui)` : ''});
+   name.textContent = t.id;
+   const pill = el('span', t.id === currentId ? 'pill active' : 'pill');
+   pill.textContent = t.id === currentId ? 'Active' : (i < 9 ? String(i + 1) : t.appearance);
+   meta.append(name, pill);
+   card.append(preview(t), meta);
+   grid.append(card);
+  });
+  const active = themes.find(t => t.id === currentId);
+  status.textContent = `${themes.length} installed${active ? ' · ' + active.id : ''}`;
+ }
+
+ function choose(i) {
+  const t = themes[i]; if (!t) return;
+  currentId = t.id; render();
+  lithPanel.command('themes.select', t.file).catch(e => { status.textContent = e.message; });
+ }
+
+ function refresh() {
+  lithPanel.command('themes.list').then(list => {
+   themes = list;
+   const flagged = list.find(t => t.current);
+   if (flagged) currentId = flagged.id;
+   render();
+  }).catch(e => { status.textContent = e.message; });
+ }
+
+ // The page follows the active theme; a new theme may also mean new files.
+ addEventListener('lith-theme', e => { currentId = e.detail.id; render(); setTimeout(refresh, 400); });
+ addEventListener('keydown', e => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const at = Math.max(0, themes.findIndex(t => t.id === currentId));
+  if (e.key === 'ArrowRight' || e.key === 'ArrowDown') { choose((at + 1) % themes.length); e.preventDefault(); }
+  else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') { choose((at - 1 + themes.length) % themes.length); e.preventDefault(); }
+  else if (/^[1-9]$/.test(e.key)) choose(Number(e.key) - 1);
+ });
+ refresh();
+})();
+</script>
+</html>

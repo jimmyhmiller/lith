@@ -1,0 +1,112 @@
+(module lith.extension-files)
+(import "lith.native" :use *)
+(import "lith.storage" :as store)
+(import "lith.runtime" :as runtime)
+(import "lith.util" :as u)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(extern renamex_np :cc (cc/C) [(ptr i8) (ptr i8) u32] (-> i32))
+(extern CC_SHA256 :cc (cc/C) [(ptr i8) u32 (ptr i8)] (-> (ptr i8)))
+
+(defn resolve [(path (ptr i8))] (-> (ptr i8))
+  (msg (ptr i8) (msg (ptr i8) path (sel c"stringByStandardizingPath") [])
+       (sel c"stringByResolvingSymlinksInPath") []))
+(defn scoped-path [(root (ptr i8)) (relative (ptr i8))] (-> (ptr i8))
+  (if (and (store/kind? root c"NSString") (> (msg u64 root (sel c"length") []) 0)
+           (store/kind? relative c"NSString")
+           (= (msg i8 relative (sel c"isAbsolutePath") []) (: 0 i8)))
+    (let [base (resolve root)
+          candidate (msg (ptr i8) (runtime/join base (utf8 relative)) (sel c"stringByStandardizingPath") [])
+          path (if (runtime/exists? candidate) (resolve candidate)
+            (runtime/join (resolve (msg (ptr i8) candidate (sel c"stringByDeletingLastPathComponent") []))
+              (utf8 (msg (ptr i8) candidate (sel c"lastPathComponent") []))))
+          prefix (if (u/equal? base (ns c"/")) base (u/append base (ns c"/")))]
+      (if (or (u/equal? base path)
+              (!= (msg i8 path (sel c"hasPrefix:") [(ptr i8)] prefix) (: 0 i8))) path (nil)))
+    (nil)))
+(defn attributes [(path (ptr i8))] (-> (ptr i8))
+  (msg (ptr i8) (runtime/files) (sel c"attributesOfItemAtPath:error:") [(ptr i8) (ptr i8)] path (nil)))
+(defn revision [(data (ptr i8))] (-> (ptr i8))
+  (let [digest (p/alloc-static (array i8 32))]
+    (CC_SHA256 (msg (ptr i8) data (sel c"bytes") [])
+      (p/cast u32 (msg u64 data (sel c"length") [])) (p/cast (ptr i8) digest))
+    (msg (ptr i8)
+      (msg (ptr i8) (class c"NSData") (sel c"dataWithBytes:length:") [(ptr i8) u64] (p/cast (ptr i8) digest) 32)
+      (sel c"base64EncodedStringWithOptions:") [u64] 0)))
+(defn error! [(reply (ptr i8)) (message (ptr i8))] (-> void)
+  (store/put! reply c"ok" (store/flag false))
+  (store/put! reply c"error" (ns message)) (do))
+(defn read-file [(path (ptr i8))] (-> (ptr i8))
+  (let [attrs (attributes path)]
+    (if (and (u/equal? (store/get attrs c"NSFileType") (ns c"NSFileTypeRegular"))
+             (<= (store/value attrs c"NSFileSize") 131072.0))
+      (let [handle (msg (ptr i8) (class c"NSFileHandle") (sel c"fileHandleForReadingAtPath:") [(ptr i8)] path)
+            data (msg (ptr i8) handle (sel c"readDataUpToLength:error:") [u64 (ptr i8)] 131073 (nil))
+            closed (msg i8 handle (sel c"closeAndReturnError:") [(ptr i8)] (nil))]
+        (if (and (!= (p/cast i64 data) 0) (<= (msg u64 data (sel c"length") []) 131072))
+          (let [text (msg (ptr i8) (msg (ptr i8) (class c"NSString") (sel c"alloc") [])
+                        (sel c"initWithData:encoding:") [(ptr i8) u64] data 4)
+                result (store/dictionary)]
+            (if (= (p/cast i64 text) 0) (nil)
+              (do (store/put! result c"text" text) (release text)
+                  (store/put! result c"revision" (revision data)) result))) (nil))) (nil))))
+(defn write-file! [(path (ptr i8)) (text (ptr i8)) (exists bool)] (-> bool)
+  (if exists
+    (!= (msg i8 text (sel c"writeToFile:atomically:encoding:error:") [(ptr i8) i8 u64 (ptr i8)] path (: 1 i8) 4 (nil)) (: 0 i8))
+    (let [temporary (runtime/join (msg (ptr i8) path (sel c"stringByDeletingLastPathComponent") [])
+          (utf8 (u/append (ns c".lith-write-")
+            (msg (ptr i8) (msg (ptr i8) (class c"NSUUID") (sel c"UUID") []) (sel c"UUIDString") []))))
+          written (!= (msg i8 text (sel c"writeToFile:atomically:encoding:error:") [(ptr i8) i8 u64 (ptr i8)] temporary (: 1 i8) 4 (nil)) (: 0 i8))
+          installed (and written (= (renamex_np (utf8 temporary) (utf8 path) (: 4 u32)) (: 0 i32)))]
+      ;; RENAME_EXCL publishes a new file atomically without replacing one that
+      ;; appeared after the absence check. A failed install leaves no scratch file.
+      (when (not installed) (runtime/remove! temporary))
+      installed)))
+
+(defn handle [(root (ptr i8)) (caps (ptr i8)) (request (ptr i8))] (-> (ptr i8))
+  (let [reply (store/dictionary) op (store/get request c"op")
+        writing (u/equal? op (ns c"files.write"))
+        path (scoped-path root (store/get request c"path"))
+        permitted (!= (msg i8 caps (sel c"containsObject:") [(ptr i8)]
+                       (ns (if writing c"workspace.write" c"workspace.read"))) (: 0 i8))]
+    (store/put! reply c"op" (ns c"reply"))
+    (store/put! reply c"id" (store/get request c"id"))
+    (store/put! reply c"ok" (store/flag true))
+    (cond (not permitted) (error! reply c"Extension does not declare the required workspace capability")
+      (= (p/cast i64 path) 0) (error! reply c"Path must remain inside the command's workspace")
+      (u/equal? op (ns c"files.list"))
+        (let [names (msg (ptr i8) (runtime/files) (sel c"contentsOfDirectoryAtPath:error:") [(ptr i8) (ptr i8)] path (nil))
+              entries (store/array)]
+          (if (or (= (p/cast i64 names) 0) (> (store/count names) 4096))
+            (error! reply c"Directory is unavailable or has more than 4096 entries")
+            (do
+              (for [i 0 (store/count names)]
+                (let [name (store/at names i) relative (runtime/join (store/get request c"path") (utf8 name))
+                      safe (scoped-path root relative)]
+                  (when (!= (p/cast i64 safe) 0)
+                    (let [entry (store/dictionary) attrs (attributes safe)]
+                      (store/put! entry c"name" name) (store/put! entry c"path" relative)
+                      (store/put! entry c"directory" (store/flag (u/equal? (store/get attrs c"NSFileType") (ns c"NSFileTypeDirectory"))))
+                      (store/add! entries entry) (do)))))
+              (store/put! reply c"value" entries) (do))))
+      (u/equal? op (ns c"files.read"))
+        (let [value (read-file path)]
+          (if (= (p/cast i64 value) 0) (error! reply c"Open requires a UTF-8 regular file of at most 128 KiB")
+            (do (store/put! reply c"value" value) (do))))
+      writing
+        (let [text (store/get request c"text") expected (store/get request c"expected")
+              exists (runtime/exists? path) previous (if exists (read-file path) (nil))]
+          (cond (or (not (store/kind? text c"NSString"))
+                    (> (msg u64 text (sel c"lengthOfBytesUsingEncoding:") [u64] 4) 131072))
+                  (error! reply c"Save requires UTF-8 text of at most 128 KiB")
+                (if exists (not (u/equal? expected (store/get previous c"revision")))
+                  (not (store/kind? expected c"NSNull")))
+                  (error! reply c"File changed on disk. Reopen it before saving; your edits have not been written")
+                :else
+                  (if (not (write-file! path text exists))
+                    (error! reply c"Could not save file")
+                    (let [value (read-file path)]
+                      (if (= (p/cast i64 value) 0) (error! reply c"Saved file could not be read back")
+                        (do (store/put! reply c"value" value) (do)))))))
+      :else (error! reply c"Unknown host operation"))
+    reply))

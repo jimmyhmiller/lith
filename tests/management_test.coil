@@ -1,0 +1,39 @@
+(module lith.management-test)
+(import "lith.native" :use *)
+(import "lith.extensions" :as ext)
+(import "lith.runtime" :as runtime)
+(import "lith.storage" :as store)
+(import "lith.util" :as u)
+
+(deftest staged-package-update-preserves-previous-install-on-validation-failure
+  (let [pool (new c"NSAutoreleasePool")
+        root (runtime/join (ns c"/tmp") (utf8 (msg (ptr i8) (msg (ptr i8) (class c"NSUUID") (sel c"UUID") []) (sel c"UUIDString") [])))
+        source (runtime/join root c"source") destination (runtime/join root c"installed")]
+    (runtime/make-dir! root)
+    (assert (runtime/copy! (ns c"build/extensions/editor") source))
+    (assert (ext/install-package! source destination (ns c"lith.editor")))
+    (msg i8 (ns c"updated") (sel c"writeToFile:atomically:encoding:error:") [(ptr i8) i8 u64 (ptr i8)] (runtime/join source c"index.js") (: 1 i8) 4 (nil))
+    (assert (ext/install-package! source destination (ns c"lith.editor")))
+    (assert (u/equal? (runtime/read-text (runtime/join destination c"index.js")) (ns c"updated")))
+    (runtime/remove! (runtime/join source c"index.js"))
+    (assert (not (ext/install-package! source destination (ns c"lith.editor"))))
+    (assert (u/equal? (runtime/read-text (runtime/join destination c"index.js")) (ns c"updated")))
+    (runtime/remove! root)
+    (release pool)))
+
+(deftest development-resource-paths-survive-changing-working-directory
+  (let [pool (new c"NSAutoreleasePool")
+        files (runtime/files)
+        cwd (msg (ptr i8) (msg (ptr i8) files (sel c"currentDirectoryPath") []) (sel c"copy") [])]
+    (runtime/remember-launch-directory!)
+    (msg i8 files (sel c"changeCurrentDirectoryPath:") [(ptr i8)] (ns c"/tmp"))
+    (let [config (runtime/resource c"config/ghostty")
+          theme (runtime/resource c"themes/light-table.json")
+          worker (runtime/development-path c"build/lith-extension-worker")]
+      (msg i8 files (sel c"changeCurrentDirectoryPath:") [(ptr i8)] cwd)
+      (assert (runtime/exists? config))
+      (assert (runtime/exists? theme))
+      (assert (runtime/exists? worker))
+      (assert (not (runtime/copy! (nil) config))))
+    (release cwd)
+    (release pool)))

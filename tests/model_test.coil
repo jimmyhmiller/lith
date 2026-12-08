@@ -1,0 +1,285 @@
+(module lith.model-test)
+(import "lith.keybindings" :as bindings)
+(import "lith.canvas-model" :as model)
+(import "lith.native" :use *)
+(import "lith.theme" :as theme)
+(import "lith.palette" :as palette)
+(import "lith.validation" :as validation)
+(import "lith.projects" :as projects)
+(import "lith.util" :as u)
+(import "lith.storage" :as store)
+(import "coil.primitive" :as p)
+
+(defn near? [(a f64) (b f64)] (-> bool)
+  (and (< (- a b) 0.00001) (> (- a b) -0.00001)))
+
+(deftest zoom-preserves-pointer-world-anchor
+  (let [camera
+          (model/Camera
+            :x 900.0
+            :y 600.0
+            :zoom 0.5)
+        pointer (Point :x 320.0 :y 220.0)
+        before (model/screen-to-world camera pointer)
+        after (model/screen-to-world (model/zoom-at camera pointer 1.8) pointer)]
+    (assert (near? (.x before) (.x after)))
+    (assert (near? (.y before) (.y after)))))
+
+(deftest new-panes-go-in-the-current-view
+  (let [at-one (model/placement-in-view (model/Camera :x 100.0 :y 50.0 :zoom 1.0) 1200.0 800.0)
+        zoomed-out (model/placement-in-view (model/Camera :x 100.0 :y 50.0 :zoom 0.5) 1200.0 800.0)
+        small (model/placement-in-view (model/Camera :x 0.0 :y 0.0 :zoom 2.0) 1200.0 800.0)]
+    (assert (near? (.x at-one) 360.0)) (assert (near? (.y at-one) 200.0))
+    (assert (near? (.w at-one) 680.0)) (assert (near? (.h at-one) 500.0))
+    (assert (near? (.x zoomed-out) 960.0)) (assert (near? (.y zoomed-out) 600.0))
+    ;; A 600×400 world view shrinks the pane to fit with a margin.
+    (assert (near? (.w small) 552.0)) (assert (near? (.h small) 352.0))
+    (assert (near? (.x small) 24.0)) (assert (near? (.y small) 24.0))))
+
+(deftest zoom-clamps-without-moving-anchor
+  (let [anchor (Point :x 400.0 :y 300.0)
+        zoomed (model/zoom-at (model/camera) anchor 1000.0)]
+    (assert (near? (.zoom zoomed) 4.0))
+    (assert (near? (.x (model/screen-to-world zoomed anchor)) 400.0))))
+
+(deftest themes-reject-invalid-colors
+  (let [pool (new c"NSAutoreleasePool")]
+    (assert (theme/valid-color? (ns c"#AbC123")))
+    (assert (not (theme/valid-color? (ns c"#ABC12Z"))))
+    (assert (not (theme/valid-color? (ns c"red"))))
+    (release pool)))
+
+(deftest layout-rejects-malformed-metadata
+  (let [pool (new c"NSAutoreleasePool")]
+    (assert (not (validation/valid? (u/parse (ns c"{}")))))
+    (assert (not (validation/valid-v1? (u/parse (ns c"{\"version\":1,\"workspaces\":[{\"name\":3}],\"panes\":[]}")))))
+    (release pool)))
+
+(defn v1-layout [] (-> (ptr i8))
+  (u/parse (ns c"{\"version\":1,\"selected\":1,\"workspaces\":[{\"name\":\"api\",\"directory\":\"/tmp/api\"},{\"name\":\"web\",\"directory\":\"/tmp/web\"}],\"panes\":[{\"id\":\"00000000-0000-0000-0000-000000000001\",\"title\":\"T\",\"target\":\"/tmp\",\"kind\":0,\"workspace\":1,\"x\":0,\"y\":0,\"w\":680,\"h\":500}]}")))
+
+(deftest version-one-layout-becomes-projects-in-one-workspace
+  (let [pool (new c"NSAutoreleasePool")
+        saved (v1-layout)]
+    (assert (validation/valid-v1? saved))
+    (assert (not (validation/valid? saved)))
+    (projects/migrate! saved)
+    (assert (validation/valid-v2? saved))
+    (assert (= (store/count (store/get saved c"projects")) 2))
+    (assert (= (store/count (store/get saved c"workspaces")) 1))
+    (assert (u/equal? (store/get (store/at (store/get saved c"workspaces") 0) c"name") (ns c"Main")))
+    (assert (= (store/value (store/at (store/get saved c"panes") 0) c"project") 1.0))
+    (assert (= (p/cast i64 (store/get (store/at (store/get saved c"panes") 0) c"workspace")) 0))
+    (assert (u/equal? (store/get (store/at (store/get saved c"workspaces") 0) c"active")
+                      (store/get (store/at (store/get saved c"projects") 1) c"id")))
+    (projects/migrate-v2! saved)
+    (assert (validation/valid? saved))
+    (let [space (store/at (store/get saved c"workspaces") 0)]
+      (assert (projects/owns? space (store/at (store/get saved c"projects") 0)))
+      (assert (projects/owns? space (store/at (store/get saved c"projects") 1))))
+    (release pool)))
+
+(defn v3-layout [] (-> (ptr i8))
+  (let [saved (v1-layout)] (projects/migrate! saved) (projects/migrate-v2! saved) saved))
+
+(deftest version-three-layout-rejects-unknown-references
+  (let [pool (new c"NSAutoreleasePool")
+        saved (v3-layout)]
+    (let [space (store/at (store/get saved c"workspaces") 0)]
+      (store/add! (store/get space c"hidden") (ns c"not-a-project"))
+      (assert (not (validation/valid? saved)))
+      (projects/set-hidden! space (ns c"not-a-project") false)
+      (assert (validation/valid? saved))
+      (store/put! space c"active" (ns c"missing"))
+      (assert (not (validation/valid? saved))))
+    (let [again (v3-layout)]
+      (store/put! (store/at (store/get again c"projects") 1) c"id"
+                  (store/get (store/at (store/get again c"projects") 0) c"id"))
+      (assert (not (validation/valid? again))))
+    (let [orphan (v3-layout)]
+      (store/put! (store/at (store/get orphan c"projects") 0) c"workspace" (ns c"no-such-workspace"))
+      (assert (not (validation/valid? orphan))))
+    (release pool)))
+
+(deftest version-three-layout-allows-a-workspace-with-no-projects
+  (let [pool (new c"NSAutoreleasePool")
+        saved (v3-layout)
+        spaces (store/get saved c"workspaces")
+        other (projects/workspace (ns c"Empty"))]
+    (store/add! spaces other)
+    (assert (validation/valid? saved))
+    ;; Selecting the empty workspace means no project is selected.
+    (store/put! saved c"workspace" (store/number 1.0))
+    (assert (not (validation/valid? saved)))
+    (store/put! saved c"selected" (store/number -1.0))
+    (assert (validation/valid? saved))
+    ;; A workspace may not hide or remember another workspace's project.
+    (store/add! (store/get other c"hidden") (store/get (store/at (store/get saved c"projects") 0) c"id"))
+    (assert (not (validation/valid? saved)))
+    (release pool)))
+
+(deftest version-two-workspaces-take-the-projects-they-showed
+  (let [pool (new c"NSAutoreleasePool")
+        saved (u/parse (ns c"{\"version\":2,\"selected\":1,\"workspace\":0,\"panes\":[],\"projects\":[{\"id\":\"A\",\"name\":\"a\",\"directory\":\"/a\"},{\"id\":\"B\",\"name\":\"b\",\"directory\":\"/b\"},{\"id\":\"C\",\"name\":\"c\",\"directory\":\"/c\"}],\"workspaces\":[{\"name\":\"one\",\"hidden\":[\"B\",\"C\"],\"active\":\"B\"},{\"name\":\"two\",\"hidden\":[\"A\",\"C\"],\"active\":\"B\"}]}"))
+        all (store/get saved c"projects")]
+    (assert (validation/valid-v2? saved))
+    (projects/migrate-v2! saved)
+    (assert (validation/valid? saved))
+    (let [one (store/at (store/get saved c"workspaces") 0)
+          two (store/at (store/get saved c"workspaces") 1)]
+      (assert (projects/owns? one (store/at all 0)))
+      (assert (projects/owns? two (store/at all 1)))
+      ;; Hidden everywhere: the first workspace takes it and keeps hiding it.
+      (assert (projects/owns? one (store/at all 2)))
+      (assert (projects/hidden? one (ns c"C")))
+      (assert (= (store/count (store/get one c"hidden")) 1))
+      (assert (= (store/count (store/get two c"hidden")) 0))
+      ;; "one" no longer owns B, so it forgets it as active, and selection moves to A.
+      (assert (= (p/cast i64 (store/get one c"active")) 0))
+      (assert (u/equal? (store/get two c"active") (ns c"B")))
+      (assert (= (store/value saved c"selected") 0.0)))
+    (release pool)))
+
+(deftest workspaces-own-hide-and-remember-their-projects
+  (let [pool (new c"NSAutoreleasePool")
+        all (store/array)
+        space (projects/workspace (ns c"W"))
+        elsewhere (projects/workspace (ns c"Elsewhere"))
+        a (projects/project (ns c"a") (ns c"/a") space)
+        x (projects/project (ns c"x") (ns c"/x") elsewhere)
+        b (projects/project (ns c"b") (ns c"/b") space)
+        c (projects/project (ns c"c") (ns c"/c") space)
+        spaces (store/array)]
+    (store/add! spaces space) (store/add! spaces elsewhere)
+    (store/add! all a) (store/add! all x) (store/add! all b) (store/add! all c)
+    (assert (= (projects/owned-count all space) 3))
+    (assert (= (projects/owner-index spaces x) 1))
+    (assert (= (projects/entry-project all space) 0))
+    (assert (= (projects/entry-project all elsewhere) 1))
+    ;; Another workspace's project is never entered, even when remembered.
+    (store/put! space c"active" (store/get x c"id"))
+    (assert (= (projects/entry-project all space) 0))
+    (store/put! space c"active" (store/get c c"id"))
+    (assert (= (projects/entry-project all space) 3))
+    (projects/set-hidden! space (store/get c c"id") true)
+    (assert (projects/hidden? space (store/get c c"id")))
+    (assert (= (projects/entry-project all space) 0))
+    (assert (= (projects/neighbor all space 2) 0))
+    (projects/set-hidden! space (store/get a c"id") true)
+    (assert (= (projects/entry-project all space) 2))
+    (assert (= (projects/neighbor all space 2) -1))
+    (projects/set-hidden! space (store/get b c"id") true)
+    (assert (= (projects/entry-project all space) -1))
+    ;; A new workspace owns nothing and enters on the empty canvas.
+    (assert (= (projects/entry-project all (projects/workspace (ns c"New"))) -1))
+    (projects/forget! spaces (store/get c c"id"))
+    (assert (not (projects/hidden? space (store/get c c"id"))))
+    (assert (= (p/cast i64 (store/get space c"active")) 0))
+    (release pool)))
+
+(deftest project-indices-follow-removal-and-reordering
+  (assert (= (projects/removed-index 3 1) 2))
+  (assert (= (projects/removed-index 1 1) -1))
+  (assert (= (projects/removed-index 0 1) 0))
+  ;; [a b c d], move a (0) to 2 -> [b c a d]
+  (assert (= (projects/moved-index 0 0 2) 2))
+  (assert (= (projects/moved-index 1 0 2) 0))
+  (assert (= (projects/moved-index 2 0 2) 1))
+  (assert (= (projects/moved-index 3 0 2) 3))
+  ;; [a b c d], move d (3) to 1 -> [a d b c]
+  (assert (= (projects/moved-index 3 3 1) 1))
+  (assert (= (projects/moved-index 1 3 1) 2))
+  (assert (= (projects/moved-index 2 3 1) 3))
+  (assert (= (projects/moved-index 0 3 1) 0)))
+
+(deftest native-chrome-theme-compatibility
+  (let [pool (new c"NSAutoreleasePool")]
+    (assert (theme/load! (ns c"themes/basalt.json")))
+    (assert (= (msg i8 (theme/color-of c"toolbar") (sel c"isEqual:") [(ptr i8)] (theme/color-of c"sidebar")) (: 1 i8)))
+    (assert (theme/load! (ns c"themes/native-light.json")))
+    (assert (= (msg i8 (theme/color-of c"paneHeader") (sel c"isEqual:") [(ptr i8)] (theme/color-of c"toolbar")) (: 0 i8)))
+    (store/put! (store/get (theme/current) c"colors") c"selection" (ns c"invalid"))
+    (assert (not (theme/valid? (theme/current))))
+    (assert (theme/load! (ns c"themes/native-dark.json")))
+    (release pool)))
+
+(deftest command-palette-matching-and-ranking
+  (let [pool (new c"NSAutoreleasePool")]
+    (assert (palette/matches? (ns c"Open Web Page") (ns c"owp")))
+    (assert (palette/matches? (ns c"日本語のノート") (ns c"日本語")))
+    (assert (not (palette/matches? (ns c"Open Web Page") (ns c"wpo"))))
+    (assert (< (palette/rank (ns c"Notes") (ns c"notes")) (palette/rank (ns c"Open notes") (ns c"notes"))))
+    (assert (< (palette/rank (ns c"Open notes") (ns c"open")) (palette/rank (ns c"Tools: Open notes") (ns c"open"))))
+    ;; Whole words in any order rank below the phrase itself and above scattered letters.
+    (assert (< (palette/rank (ns c"Pane: Close") (ns c"close")) (palette/rank (ns c"Pane: Close") (ns c"close pane"))))
+    (assert (< (palette/rank (ns c"Pane: Close") (ns c"close pane")) (palette/rank (ns c"Open Web Page") (ns c"owp"))))
+    (assert (= (palette/rank (ns c"Terminal") (ns c"zzzz")) palette/NO-MATCH))
+    (release pool)))
+
+(deftest canvas-gesture-keeps-ownership-over-content-and-momentum
+  (let [idle (model/Gesture :owner 0 :time 0.0 :phased false)
+        begin (model/gesture-step idle true 1 0 1.0)
+        crossed (model/gesture-step begin false 4 0 4.0)
+        lifted (model/gesture-step crossed false 8 0 4.1)
+        momentum (model/gesture-step lifted false 0 1 4.2)
+        tail (model/gesture-step momentum false 0 4 4.3)
+        next (model/gesture-step tail false 1 0 5.0)]
+    (assert (= (.owner crossed) 1))
+    (assert (= (.owner lifted) 1))
+    (assert (not (model/gesture-finished? 8 0)))
+    (assert (= (.owner momentum) 1))
+    (assert (= (.owner tail) 1))
+    (assert (= (.owner next) 2))
+    (assert (model/gesture-finished? 0 8))
+    (assert (model/gesture-finished? 16 0))))
+
+(deftest content-gesture-is-not-stolen-by-canvas
+  (let [idle (model/Gesture :owner 0 :time 0.0 :phased false)
+        begin (model/gesture-step idle false 1 0 1.0)
+        crossed (model/gesture-step begin true 4 0 2.0)]
+    (assert (= (.owner crossed) 2))))
+
+(deftest phase-less-wheel-bursts-release-after-idle
+  (let [idle (model/Gesture :owner 0 :time 0.0 :phased false)
+        begin (model/gesture-step idle true 0 0 1.0)
+        crossed (model/gesture-step begin false 0 0 1.05)
+        next (model/gesture-step crossed false 0 0 1.5)]
+    (assert (= (.owner crossed) 1))
+    (assert (= (.owner next) 2))))
+
+(deftest origin-shadows-track-each-axis-and-saturate
+  (let [origin (model/edges (model/camera) 1000.0 800.0 600.0)
+        away (model/edges (model/Camera :x 300.0 :y 150.0 :zoom 1.0) 1000.0 800.0 600.0)
+        far (model/edges (model/Camera :x 1200.0 :y 600.0 :zoom 0.5) 1000.0 800.0 600.0)
+        zoomed (model/edges (model/Camera :x 300.0 :y 150.0 :zoom 2.0) 1000.0 800.0 600.0)]
+    (assert (= (.left origin) 0.0)) (assert (= (.top origin) 0.0))
+    (assert (= (.left away) 0.5)) (assert (= (.top away) 0.25))
+    (assert (= (.left far) 1.0)) (assert (= (.top far) 1.0))
+    (assert (= (.left zoomed) (.left away)))
+    (assert (= (.top zoomed) (.top away)))
+    (assert (= (.right far) 0.0)) (assert (= (.bottom far) 0.0))))
+
+(deftest shortcut-matches-modifiers-and-ignores-caps-lock
+  (let [pool (new c"NSAutoreleasePool")]
+    (assert (u/equal? (bindings/chord (ns c"E") 1638400) (ns c"cmd+alt+e")))
+    (assert (u/equal? (bindings/chord (ns c"K") 393216) (ns c"ctrl+shift+k")))
+    (release pool)))
+
+(deftest a-pane-added-beside-others-covers-none-of-them
+  (let [wanted (rect 300.0 200.0 680.0 500.0)
+        terminal (rect 416.0 288.0 680.0 500.0)
+        (mut panes) (zeroed (array Rect 2))
+        taken (slice::new (index (mut panes) 0) 2)
+        alone (model/free-place wanted (slice::new (index (mut panes) 0) 0) 24.0)]
+    (set! (index (mut panes) 0) terminal)
+    (set! (index (mut panes) 1) (rect 416.0 820.0 680.0 300.0))
+    ;; An empty canvas, or room where it was wanted, keeps the place.
+    (assert (= (.x alone) 300.0))
+    (assert (= (.y alone) 200.0))
+    (let [place (model/free-place wanted taken 24.0)]
+      (assert (model/clear-of? place taken 24.0))
+      (assert (and (>= (.x place) 0.0) (>= (.y place) 0.0)))
+      (assert (= (.w place) 680.0))
+      ;; Left of and above the panes there is no room, so it goes to the right, level.
+      (assert (= (.x place) 1120.0))
+      (assert (= (.y place) 200.0)))))

@@ -1,0 +1,27 @@
+(module lith.pipe-test)
+(import "lith.cli-pipe" :as pipe)
+(import "coil.slice" :use *)
+
+(deftest piped-text-is-sent-in-whole-lines
+  ;; An unfinished line waits for the rest of it.
+  (assert (= (pipe/cut "one" 100 false) 0))
+  (assert (= (pipe/cut "one\ntwo" 100 false) 4))
+  (assert (= (pipe/cut "one\ntwo\n" 100 false) 8))
+  ;; At the end of the input, the last line needs no line break.
+  (assert (= (pipe/cut "one\ntwo" 100 true) 7))
+  (assert (= (pipe/cut "" 100 true) 0)))
+
+(deftest piped-text-stays-within-the-limit
+  (assert (= (pipe/cut "one\ntwo\nthree\n" 9 false) 8))
+  (assert (= (pipe/cut "one\ntwo\nthree\n" 9 true) 8))
+  ;; A line longer than the limit is split.
+  (assert (= (pipe/cut "abcdefgh" 4 false) 4))
+  (assert (= (pipe/cut "abcdefgh" 4 true) 4))
+  ;; It has not outgrown the limit yet, so the line may still end.
+  (assert (= (pipe/cut "abcd" 4 false) 0)))
+
+(deftest a-long-line-is-split-between-characters
+  ;; é is two bytes: the split never lands inside it.
+  (assert (= (pipe/cut "abcé" 4 false) 3))
+  (assert (= (pipe/cut "abcéd" 4 false) 3))
+  (assert (= (pipe/cut "abcéd" 5 false) 5)))

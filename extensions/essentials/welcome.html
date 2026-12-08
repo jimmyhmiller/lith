@@ -1,0 +1,8 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Getting started</title><style>
+:root{font:15px -apple-system,sans-serif;color:var(--lith-text);background:var(--lith-surface)}body{margin:32px;line-height:1.6}h1{font-size:32px;letter-spacing:-1px}h2{font-size:18px}p{color:var(--lith-muted)}button{font:inherit;color:var(--lith-text);background:var(--lith-sidebar);border:1px solid var(--lith-border);border-radius:8px;padding:10px 16px;cursor:pointer}kbd{background:var(--lith-canvas);padding:2px 6px;border-radius:4px}</style>
+<h1>Your tools, together.</h1><p>Keep a terminal, a development preview, and your notes in one workspace.</p>
+<h2>Start with a folder</h2><p>Choose Workspace → New Workspace… to select a folder. Its terminal starts in that directory. Run your usual development command, then use Add pane → Web page to open its local URL.</p>
+<h2>Make room to think</h2><p>Drag pane headers to arrange your tools. Resize at the bottom right. Drag empty space to pan; Fit all panes fits your workspace. Focus gives one pane your attention.</p>
+<h2>Find your way back</h2><p><kbd>⌘P</kbd> finds a pane, <kbd>⌘0</kbd> shows everything, and <kbd>⌘K</kbd> opens extension commands. Quitting keeps terminal sessions running; closing a terminal explicitly stops it.</p>
+<button onclick="lithPanel.command('notes.open')">Open notes</button> <button onclick="lithPanel.command('docs.open')">Open documentation</button>
+<p>Theme changes apply here immediately. This page is a packaged TypeScript extension panel; native extensions need no HTML.</p><script src="web.js"></script></html>

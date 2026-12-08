@@ -1,0 +1,65 @@
+{
+  "id": "Ember",
+  "appearance": "dark",
+  "fontSize": 13,
+  "colors": {
+    "canvas": "#1A120D",
+    "sidebar": "#22170F",
+    "surface": "#261A12",
+    "text": "#F3E3D0",
+    "muted": "#A88B6E",
+    "accent": "#FF7A2F",
+    "border": "#3D2A1C",
+    "toolbar": "#22170F",
+    "paneHeader": "#2E1F15",
+    "paneHeaderActive": "#3F2A1B",
+    "selection": "#FF7A2F33",
+    "groupOutline": "#FF7A2F",
+    "groupFill": "#FF7A2F10",
+    "canvasShadow": "#000000",
+    "terminalBackground": "#1C130D",
+    "terminalForeground": "#F3E3D0",
+    "terminalCursor": "#FF7A2F",
+    "terminalSelection": "#4A2E1C"
+  },
+  "terminalPalette": [
+    "#2A1C13",
+    "#E8563A",
+    "#9DBF5A",
+    "#F2B544",
+    "#6F9FD8",
+    "#D47AA8",
+    "#6CC2B0",
+    "#F3E3D0",
+    "#6E5440",
+    "#FF7A5C",
+    "#B8D67A",
+    "#FFCB6B",
+    "#93BBEA",
+    "#E89CC2",
+    "#8FDBCB",
+    "#FFF5E8"
+  ],
+  "metrics": {
+    "paneCornerRadius": 8,
+    "paneBorderWidth": 0,
+    "paneHeaderHeight": 34,
+    "sidebarWidth": 230,
+    "sidebarRowHeight": 28,
+    "sidebarSelectionRadius": 6
+  },
+  "fonts": {
+    "ui": {
+      "family": "Futura",
+      "size": 13
+    },
+    "terminal": {
+      "family": "Menlo"
+    }
+  },
+  "terminal": {
+    "cursorStyle": "block_hollow",
+    "paddingX": 14,
+    "paddingY": 12
+  }
+}

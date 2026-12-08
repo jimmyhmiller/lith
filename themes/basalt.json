@@ -1,0 +1,49 @@
+{
+  "id": "Basalt",
+  "appearance": "dark",
+  "fontSize": 13,
+  "colors": {
+    "canvas": "#11171b",
+    "sidebar": "#182127",
+    "surface": "#202b32",
+    "text": "#dce5e7",
+    "muted": "#98aab4",
+    "accent": "#83bdb3",
+    "border": "#37464e",
+    "terminalBackground": "#11171b",
+    "terminalForeground": "#dce5e7",
+    "terminalCursor": "#83bdb3",
+    "terminalSelection": "#34514f",
+    "routeSurface": "#322538",
+    "modelSurface": "#332d24",
+    "templateSurface": "#183434",
+    "resultSurface": "#293340",
+    "previewSurface": "#224657",
+    "codeSurface": "#282d32",
+    "syntaxKeyword": "#d49acf",
+    "syntaxString": "#8ac9bb",
+    "syntaxNumber": "#dfb57d"
+  },
+  "terminalPalette": [
+    "#1b2329",
+    "#e06c75",
+    "#98c379",
+    "#e5c07b",
+    "#61afef",
+    "#c678dd",
+    "#56b6c2",
+    "#dce5e7",
+    "#59646e",
+    "#f08a91",
+    "#b4d88c",
+    "#f0d396",
+    "#83c3f7",
+    "#dba0ec",
+    "#80ccd3",
+    "#ffffff"
+  ],
+  "metrics": {
+    "paneCornerRadius": 4,
+    "paneBorderWidth": 0
+  }
+}

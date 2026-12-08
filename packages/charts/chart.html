@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chart</title>
+<style>
+:root{color-scheme:light dark;--s0:#257de0;--s1:#f47230;--s2:#00b894;--s3:#f2a600;--s4:#ee7fac;--s5:#008a17;--s6:#6a4ce2;--s7:#ec4647}
+:root[data-appearance=dark]{--s0:#338ced;--s1:#e76624;--s2:#00a888;--s3:#d28e05;--s4:#e24d8b;--s5:#0aac23;--s6:#9887ef;--s7:#eb6263}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{display:flex;flex-direction:column;font:12px/1.35 var(--lith-font-ui,-apple-system,BlinkMacSystemFont,sans-serif);color:var(--lith-text);background:var(--lith-surface);overflow:hidden}
+header{flex:none;display:flex;align-items:flex-start;gap:12px;padding:10px 14px 0;min-height:34px}
+#legend{flex:1;min-width:0;display:flex;flex-wrap:wrap;gap:2px 4px;max-height:66px;overflow-y:auto}
+#legend button{display:flex;align-items:center;gap:6px;max-width:220px;padding:3px 6px;border:0;border-radius:6px;font:inherit;color:inherit;background:none;cursor:pointer}
+#legend button:hover{background:var(--lith-canvas)}
+#legend button[aria-pressed=false]{color:var(--lith-muted);text-decoration:line-through}
+#legend button[aria-pressed=false] i{opacity:.3}
+#legend span,#tip span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#legend i{flex:none;width:10px;height:10px;border-radius:2px}
+#legend.lines i{height:2px;border-radius:1px;width:14px}
+#legend.dots i{border-radius:50%;width:8px;height:8px}
+select{flex:none;font:inherit;color:var(--lith-text);background:var(--lith-surface);border:1px solid var(--lith-border);border-radius:6px;padding:3px 6px}
+:focus-visible{outline:2px solid var(--lith-accent);outline-offset:1px}
+#plot{flex:1;min-height:0;position:relative;overflow-x:hidden;overflow-y:auto;margin-top:6px}
+svg{display:block;outline-offset:-2px}
+svg text{font-size:11px;fill:var(--lith-muted);font-variant-numeric:tabular-nums}
+svg .name{fill:var(--lith-text);font-variant-numeric:normal}
+.grid{stroke:var(--lith-border);opacity:.45}
+.base{stroke:var(--lith-border)}
+.line{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.wash{opacity:.1}
+.dots,.ring{fill:none;stroke-linecap:round}
+.ring{stroke:var(--lith-surface)}
+.cross{stroke:var(--lith-muted)}
+.band{fill:var(--lith-text);opacity:.07}
+#tip{position:fixed;z-index:2;pointer-events:none;max-width:280px;padding:7px 9px;border:1px solid var(--lith-border);border-radius:8px;background:var(--lith-surface);box-shadow:0 4px 14px rgb(0 0 0/.18)}
+#tip div{display:flex;align-items:center;gap:6px}
+#tip .at{color:var(--lith-muted);margin-bottom:3px}
+#tip i{flex:none;width:12px;height:2px;border-radius:1px}
+#tip b{font-weight:600;font-variant-numeric:tabular-nums}
+#tip span{color:var(--lith-muted)}
+#table{flex:1;min-height:0;overflow:auto;margin-top:6px;padding:0 14px}
+table{border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{padding:4px 14px 4px 0;text-align:left;white-space:nowrap;border-bottom:1px solid var(--lith-border)}
+th{position:sticky;top:0;background:var(--lith-surface);color:var(--lith-muted);font-weight:500}
+.n{text-align:right}
+#empty{flex:1;display:grid;place-content:center;gap:10px;padding:24px;text-align:center;color:var(--lith-muted)}
+#empty p{margin:0}
+#empty code{display:block;font:12px ui-monospace,Menlo,monospace;color:var(--lith-text);background:var(--lith-canvas);border-radius:6px;padding:8px 12px;user-select:text;-webkit-user-select:text}
+footer{flex:none;padding:4px 14px 9px;font-size:11px;color:var(--lith-muted)}
+footer p{margin:0}
+[hidden]{display:none!important}
+</style>
+<header><div id="legend" aria-label="Series"></div><select id="type" aria-label="Chart type"></select></header>
+<main id="plot"></main>
+<div id="table" tabindex="0" aria-label="Data" hidden></div>
+<div id="empty" hidden><p id="why"></p><code id="how"></code></div>
+<footer role="status"><p id="status"></p><p id="notes"></p></footer>
+<div id="tip" hidden></div>
+<script src="web.js"></script>
+<script src="page.js"></script>
+</html>

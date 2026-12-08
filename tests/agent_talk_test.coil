@@ -1,0 +1,235 @@
+(module lith.agent-talk-test)
+(import "lith.native" :use *)
+(import "lith.util" :as u)
+(import "lith.storage" :as store)
+(import "lith.runtime" :as runtime)
+(import "lith.agent-talk" :as talk)
+(import "coil.primitive" :as p)
+
+;;; The fixtures are what Claude Code 2.1.337 and Codex 0.174.0 really printed.
+
+(defn talking [(speaks (ptr i8))] (-> (ptr i8))
+  (let [c (talk/conversation (ns speaks) (ns c"/work/w") (ns c"/plugins") (ns c"Read the guide."))]
+    (talk/hello! c)
+    c))
+
+(deftest what-is-said-before-the-program-starts-is-told-when-it-does
+  (let [pool (new c"NSAutoreleasePool")
+        c (talk/conversation (ns c"claude") (ns c"/work/w") (ns c"/plugins") (ns c"Read the guide."))]
+    (talk/say! c (ns c"first"))
+    (assert (= (store/count (store/get c c"out")) 0))
+    (talk/hello! c)
+    (assert (= (store/count (store/get c c"out")) 1))
+    (assert (= (store/count (store/get c c"held")) 0))
+    (release c) (release pool)))
+
+;;; Play the lines of FIXTURE into C, the first LIMIT of them, or all if it is -1.
+(defn play! [(c (ptr i8)) (fixture (ptr i8)) (limit i64)] (-> i64)
+  (let [text (runtime/read-text (u/append (ns c"fixtures/agents/") fixture))
+        lines (msg (ptr i8) text (sel c"componentsSeparatedByString:") [(ptr i8)] (ns c"\n"))
+        n (if (< limit 0) (store/count lines) limit)]
+    (assert (> (store/count lines) 1))
+    (for [i 0 n] (talk/heard! c (store/at lines i)))
+    n))
+
+;;; The last item of this KIND whose text has TEXT in it, or -1.
+(defn index-of [(c (ptr i8)) (kind (ptr i8)) (text (ptr i8))] (-> i64)
+  (let [all (talk/items c) (mut found) -1]
+    (for [i 0 (store/count all)]
+      (let [item (store/at all i)]
+        (when (and (u/equal? (store/get item c"kind") (ns kind))
+                   (or (= (strlen text) (: 0 u64))
+                       (!= (msg i8 (store/get item c"text") (sel c"containsString:") [(ptr i8)] (ns text)) (: 0 i8))))
+          (set! found i))))
+    (load found)))
+
+(defn sent [(c (ptr i8)) (i i64)] (-> (ptr i8)) (u/parse (store/at (store/get c c"out") i)))
+
+(defn kind-at [(c (ptr i8)) (i i64)] (-> (ptr i8)) (store/get (store/at (talk/items c) i) c"kind"))
+
+(deftest claude-is-told-what-the-person-says
+  (let [pool (new c"NSAutoreleasePool") c (talking c"claude")]
+    (talk/say! c (ns c"Make a clock plugin"))
+    (assert (talk/busy? c))
+    (let [m (sent c 0)]
+      (assert (u/equal? (store/get m c"type") (ns c"user")))
+      (assert (u/equal? (store/get (store/at (store/get (store/get m c"message") c"content") 0) c"text") (ns c"Make a clock plugin"))))
+    (assert (= (index-of c c"you" c"clock") 0))
+    (release c) (release pool)))
+
+(deftest claude-asks-before-running-a-command
+  (let [pool (new c"NSAutoreleasePool") c (talking c"claude")]
+    (talk/say! c (ns c"touch made.txt"))
+    ;; Up to the request for permission.
+    (play! c (ns c"claude-allow.jsonl") 22)
+    (let [said (index-of c c"said" c"made.txt") did (index-of c c"did" c"")]
+      (assert (> said 0))
+      (assert (> did said))
+      (assert (u/equal? (store/get (store/at (talk/items c) did) c"detail") (ns c"touch made.txt")))
+      (assert (u/equal? (store/get (store/at (talk/items c) did) c"state") (ns c"running"))))
+    (assert (= (store/count (talk/waiting c)) 1))
+    (let [asked (talk/question c) choices (store/get asked c"choices")]
+      (assert (u/equal? (store/get asked c"detail") (ns c"touch made.txt")))
+      (assert (= (store/count choices) 3))
+      (assert (u/equal? (store/get (store/at choices 1) c"label") (ns c"Allow in This Conversation")))
+      ;; Only the rule for this command, for as long as the conversation lasts.
+      (let [kept (store/get (store/get (store/get (store/get (store/at choices 1) c"answer") c"response") c"response") c"updatedPermissions")]
+        (assert (= (store/count kept) 2))
+        (assert (u/equal? (store/get (store/at kept 0) c"destination") (ns c"session")))))
+    (talk/pick! c 0)
+    (assert (= (store/count (talk/waiting c)) 0))
+    (let [m (sent c 1) response (store/get (store/get m c"response") c"response")]
+      (assert (u/equal? (store/get m c"type") (ns c"control_response")))
+      (assert (u/equal? (store/get response c"behavior") (ns c"allow")))
+      (assert (u/equal? (store/get (store/get response c"updatedInput") c"command") (ns c"touch made.txt"))))
+    (play! c (ns c"claude-allow.jsonl") -1)
+    (assert (not (talk/busy? c)))
+    (assert (store/flag? c c"unread"))
+    (let [did (index-of c c"did" c"")]
+      (assert (u/equal? (store/get (store/at (talk/items c) did) c"state") (ns c"done"))))
+    (assert (> (index-of c c"said" c"again") 0))
+    (assert (= (index-of c c"error" c"") -1))
+    (release c) (release pool)))
+
+(deftest a-refusal-can-say-what-to-do-instead
+  (let [pool (new c"NSAutoreleasePool") c (talking c"claude")]
+    (talk/say! c (ns c"touch made.txt"))
+    (play! c (ns c"claude-allow.jsonl") 22)
+    (talk/reply! c (ns c"Call it other.txt"))
+    (let [denied (sent c 1) told (sent c 2)]
+      (assert (u/equal? (store/get (store/get (store/get denied c"response") c"response") c"behavior") (ns c"deny")))
+      (assert (u/equal? (store/get told c"type") (ns c"user"))))
+    (assert (u/equal? (kind-at c (- (store/count (talk/items c)) 1)) (ns c"you")))
+    (release c) (release pool)))
+
+(deftest claude-questions-are-answered-in-lith
+  (let [pool (new c"NSAutoreleasePool") c (talking c"claude")]
+    (talk/say! c (ns c"Ask me red or blue"))
+    (play! c (ns c"claude-question.jsonl") 30)
+    (let [asked (talk/question c)]
+      (assert (u/equal? (store/get asked c"text") (ns c"Red or blue?")))
+      (assert (= (store/count (store/get asked c"choices")) 2)))
+    ;; Asking is not doing.
+    (assert (= (index-of c c"did" c"") -1))
+    (talk/pick! c 1)
+    (let [response (store/get (store/get (sent c 1) c"response") c"response")]
+      (assert (u/equal? (store/get (store/get (store/get response c"updatedInput") c"answers") c"Red or blue?") (ns c"Blue"))))
+    (assert (> (index-of c c"you" c"Blue") 0))
+    (release c) (release pool)))
+
+(deftest stopping-claude-interrupts-it
+  (let [pool (new c"NSAutoreleasePool") c (talking c"claude") lines 0]
+    (talk/say! c (ns c"Count"))
+    (assert (talk/stop! c))
+    (let [m (sent c 1)]
+      (assert (u/equal? (store/get (store/get m c"request") c"subtype") (ns c"interrupt"))))
+    ;; It stopped, and is then asked something else.
+    (play! c (ns c"claude-question.jsonl") -1)
+    (assert (> (index-of c c"note" c"Stopped") 0))
+    (assert (= (index-of c c"error" c"") -1))
+    (assert (> (index-of c c"said" c"till here") 0))
+    (release c) (release pool)))
+
+(deftest claude-errors-are-shown-once
+  (let [pool (new c"NSAutoreleasePool") c (talking c"claude")]
+    (talk/say! c (ns c"hi"))
+    (play! c (ns c"claude-error.jsonl") -1)
+    (assert (> (index-of c c"said" c"no-such-model") 0))
+    (assert (= (index-of c c"error" c"") -1))
+    (assert (not (talk/busy? c)))
+    (release c) (release pool)))
+
+(deftest a-program-that-ends-says-why
+  (let [pool (new c"NSAutoreleasePool") c (talking c"claude")]
+    (talk/say! c (ns c"hi"))
+    (talk/ended! c 1 (ns c"  Not logged in. Run claude /login.\n"))
+    (assert (= (index-of c c"error" c"Not logged in. Run claude /login.") 1))
+    (assert (not (talk/busy? c)))
+    (release c) (release pool)))
+
+(deftest codex-starts-a-thread-then-a-turn
+  (let [pool (new c"NSAutoreleasePool") c (talking c"codex")]
+    (talk/say! c (ns c"touch made.txt"))
+    ;; Nothing but hello until there is a thread to say it in.
+    (assert (= (store/count (store/get c c"out")) 1))
+    (assert (u/equal? (store/get (sent c 0) c"method") (ns c"initialize")))
+    (play! c (ns c"codex-allow.jsonl") 3)
+    (assert (u/equal? (store/get (sent c 1) c"method") (ns c"initialized")))
+    (assert (u/equal? (store/get (sent c 2) c"method") (ns c"thread/start")))
+    (assert (u/equal? (store/get (store/get (sent c 2) c"params") c"developerInstructions") (ns c"Read the guide.")))
+    (assert (u/equal? (store/get (sent c 3) c"method") (ns c"turn/start")))
+    (play! c (ns c"codex-allow.jsonl") 28)
+    (let [asked (talk/question c)]
+      (assert (u/equal? (store/get asked c"detail") (ns c"touch made.txt")))
+      (assert (u/equal? (store/get asked c"text") (ns c"May I run touch made.txt in the current directory?"))))
+    (talk/pick! c 1)
+    (let [m (sent c 4)]
+      (assert (u/equal? (store/get (store/get m c"result") c"decision") (ns c"acceptForSession"))))
+    (play! c (ns c"codex-allow.jsonl") -1)
+    (assert (not (talk/busy? c)))
+    (assert (> (index-of c c"said" c"I’ll run") 0))
+    (assert (> (index-of c c"said" c"done") 0))
+    (assert (u/equal? (store/get (store/at (talk/items c) (index-of c c"did" c"")) c"state") (ns c"done")))
+    (release c) (release pool)))
+
+(deftest codex-may-write-plugins-where-it-may-write
+  (let [pool (new c"NSAutoreleasePool") sandbox (store/dictionary) roots (store/array)]
+    (store/put! sandbox c"type" (ns c"workspaceWrite")) (store/add! roots (ns c"/a")) (store/put! sandbox c"writableRoots" roots)
+    (let [out (talk/with-plugins sandbox (ns c"/plugins"))]
+      (assert (= (store/count (store/get out c"writableRoots")) 2))
+      (assert (= (store/count roots) 1)))
+    (store/put! sandbox c"type" (ns c"readOnly"))
+    (assert (= (p/cast i64 (talk/with-plugins sandbox (ns c"/plugins"))) 0))
+    (release pool)))
+
+(deftest acp-agents-are-told-of-lith-once
+  (let [pool (new c"NSAutoreleasePool") c (talking c"acp")]
+    (talk/say! c (ns c"hi"))
+    (talk/heard! c (ns c"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}"))
+    (assert (u/equal? (store/get (sent c 1) c"method") (ns c"session/new")))
+    (talk/heard! c (ns c"{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"sessionId\":\"s1\"}}"))
+    (let [prompt (store/get (store/get (sent c 2) c"params") c"prompt")]
+      (assert (= (store/count prompt) 2))
+      (assert (u/equal? (store/get (store/at prompt 1) c"text") (ns c"Read the guide."))))
+    (talk/heard! c (ns c"{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Hel\"}}}}"))
+    (talk/heard! c (ns c"{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t1\",\"title\":\"Write clock.js\",\"status\":\"pending\",\"locations\":[{\"path\":\"/work/w/clock.js\"}]}}}"))
+    (talk/heard! c (ns c"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"t1\"},\"options\":[{\"optionId\":\"a\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"r\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]}}"))
+    (let [asked (talk/question c)]
+      (assert (u/equal? (store/get asked c"text") (ns c"Write clock.js")))
+      (assert (u/equal? (store/get asked c"detail") (ns c"clock.js")))
+      (assert (= (store/count (store/get asked c"choices")) 2)))
+    (talk/pick! c 0)
+    (assert (u/equal? (store/get (store/get (store/get (sent c 3) c"result") c"outcome") c"optionId") (ns c"a")))
+    (talk/heard! c (ns c"{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"t1\",\"status\":\"completed\"}}}"))
+    (talk/heard! c (ns c"{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"Done\"}}}}"))
+    (talk/heard! c (ns c"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"stopReason\":\"end_turn\"}}"))
+    (assert (not (talk/busy? c)))
+    (assert (= (index-of c c"said" c"Hel") 1))
+    (assert (= (index-of c c"did" c"clock") 2))
+    (assert (= (index-of c c"said" c"Done") 3))
+    ;; Asked again, it is not told of Lith again.
+    (talk/say! c (ns c"more"))
+    (assert (= (store/count (store/get (store/get (sent c 4) c"params") c"prompt")) 1))
+    (release c) (release pool)))
+
+(deftest an-acp-agent-that-refuses-to-start-says-why
+  (let [pool (new c"NSAutoreleasePool") c (talking c"acp")]
+    (talk/say! c (ns c"hi"))
+    (talk/heard! c (ns c"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1}}"))
+    (talk/heard! c (ns c"{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32000,\"message\":\"This client is no longer supported.\"}}"))
+    (assert (= (index-of c c"error" c"no longer supported") 1))
+    (assert (not (talk/busy? c)))
+    (release c) (release pool)))
+
+(deftest a-plain-agent-is-reminded-of-the-conversation
+  (let [pool (new c"NSAutoreleasePool") c (talking c"text")]
+    (talk/say! c (ns c"first"))
+    (talk/printed! c (ns c"\x1b;[1mAnswer\x1b;[0m one"))
+    (talk/ended! c 0 (ns c""))
+    (assert (= (index-of c c"said" c"Answer one") 1))
+    (assert (= (index-of c c"error" c"") -1))
+    (talk/say! c (ns c"second"))
+    (let [asked (talk/with-history c (ns c"second"))]
+      (assert (!= (msg i8 asked (sel c"hasPrefix:") [(ptr i8)] (ns c"This is the conversation so far.\n\nPerson: first\n\nYou: Answer one")) (: 0 i8)))
+      (assert (!= (msg i8 asked (sel c"hasSuffix:") [(ptr i8)] (ns c"Now the person says:\n\nsecond")) (: 0 i8))))
+    (release c) (release pool)))

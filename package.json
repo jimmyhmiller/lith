@@ -1,0 +1,38 @@
+{
+  "name": "lith-workspace",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "build:sdk": "tsc -p sdk/tsconfig.json && node scripts/bundle-extensions.mjs",
+    "test:sdk": "node --test tests/sdk.test.mjs",
+    "check:extensions": "tsc -p extensions/tsconfig.json && tsc -p packages/tsconfig.json",
+    "test:editor": "node --test tests/editor.test.mjs",
+    "test:hackernews": "node scripts/package.mjs hackernews && node --test tests/hackernews.test.mjs",
+    "test:charts": "node scripts/package.mjs charts && node --test tests/charts.test.mjs",
+    "test:worker": "python3 tests/extension_worker_test.py",
+    "test:startup": "python3 tests/startup_test.py",
+    "charts:install": "node scripts/package.mjs charts --install",
+    "hackernews:install": "node scripts/package.mjs hackernews --install",
+    "hackernews:dev": "node scripts/package.mjs hackernews --install --watch"
+  },
+  "devDependencies": {
+    "@types/sql.js": "^1.4.11",
+    "esbuild": "0.28.2",
+    "happy-dom": "^21.0.4",
+    "typescript": "7.0.2"
+  },
+  "dependencies": {
+    "@codemirror/commands": "^6.11.1",
+    "@codemirror/lang-css": "^6.3.1",
+    "@codemirror/lang-html": "^6.4.12",
+    "@codemirror/lang-javascript": "^6.2.5",
+    "@codemirror/lang-json": "^6.0.2",
+    "@codemirror/lang-markdown": "^6.5.2",
+    "@codemirror/lang-python": "^6.2.1",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.43.15",
+    "codemirror": "^6.0.2",
+    "sql.js": "^1.16.0",
+    "text-encoding": "^0.7.0"
+  }
+}

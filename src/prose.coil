@@ -1,0 +1,165 @@
+(module lith.prose)
+(import "coil.primitive" :as p)
+(import "lith.native" :use *)
+(import "lith.storage" :as store)
+(import "lith.util" :as u)
+
+;;; Markdown as an agent writes it, made into text to read: paragraphs, headings, lists,
+;;; quotes and code, with bold, italics, code and links inside a line. A line break stays
+;;; one, as agents mean it to.
+
+;;; NSInlinePresentationIntent's emphasized, stronglyEmphasized, code and strikethrough.
+(const EMPHASIZED 1)
+(const STRONG 2)
+(const CODE 4)
+(const STRUCK 32)
+;;; NSItalicFontMask.
+(const ITALIC 1)
+
+;;; How text of one kind looks.
+(defstruct Look [(size f64) (weight f64) (color (ptr i8)) (code (ptr i8))])
+
+(defn mono [(size f64) (weight f64)] (-> (ptr i8))
+  (msg (ptr i8) (class c"NSFont") (sel c"monospacedSystemFontOfSize:weight:") [f64 f64] size weight))
+
+(defn paragraph [(before f64) (indent f64) (first-indent f64)] (-> (ptr i8))
+  (let [style (msg (ptr i8) (new c"NSMutableParagraphStyle") (sel c"autorelease") [])]
+    (msg i64 style (sel c"setParagraphSpacingBefore:") [f64] before)
+    (msg i64 style (sel c"setHeadIndent:") [f64] indent)
+    (msg i64 style (sel c"setFirstLineHeadIndent:") [f64] first-indent)
+    (msg i64 style (sel c"setLineSpacing:") [f64] 2.0)
+    ;; A tab lines up what follows a list's marker.
+    (msg i64 style (sel c"setTabStops:") [(ptr i8)] (store/array))
+    (msg i64 style (sel c"setDefaultTabInterval:") [f64] (if (> indent 0.0) indent 28.0))
+    style))
+
+(defn attributes [(font (ptr i8)) (color (ptr i8)) (style (ptr i8))] (-> (ptr i8))
+  (let [d (store/dictionary)]
+    (store/put! d c"NSFont" font)
+    (store/put! d c"NSColor" color)
+    (store/put! d c"NSParagraphStyle" style)
+    d))
+
+(defn plain [(text (ptr i8)) (attributes (ptr i8))] (-> (ptr i8))
+  (msg (ptr i8) (msg (ptr i8) (msg (ptr i8) (class c"NSMutableAttributedString") (sel c"alloc") [])
+                     (sel c"initWithString:attributes:") [(ptr i8) (ptr i8)] text attributes)
+       (sel c"autorelease") []))
+
+(defn add! [(out (ptr i8)) (piece (ptr i8))] (-> void)
+  (msg i64 out (sel c"appendAttributedString:") [(ptr i8)] piece) (do))
+
+(defn parsing-options [] (-> (ptr i8))
+  (let [options (msg (ptr i8) (new c"NSAttributedStringMarkdownParsingOptions") (sel c"autorelease") [])]
+    ;; Only what is inside a line, keeping its spaces, and what can be made sense of.
+    (msg i64 options (sel c"setInterpretedSyntax:") [i64] 2)
+    (msg i64 options (sel c"setFailurePolicy:") [i64] 1)
+    options))
+
+;;; TEXT, one line, with its own bold, italics, code and links, in LOOK.
+(defn inline [(text (ptr i8)) (look Look) (style (ptr i8))] (-> (ptr i8))
+  (let [options (parsing-options)
+        parsed (msg (ptr i8) (msg (ptr i8) (class c"NSAttributedString") (sel c"alloc") [])
+                    (sel c"initWithMarkdownString:options:baseURL:error:") [(ptr i8) (ptr i8) (ptr i8) (ptr i8)]
+                    text options (nil) (nil))
+        base (attributes (ui-font-exact (.size look) (.weight look)) (.color look) style)]
+    (if (= (p/cast i64 parsed) 0)
+        (plain text base)
+        (let [out (plain (msg (ptr i8) parsed (sel c"string") []) base)
+              n (msg u64 parsed (sel c"length") [])
+              (mut at) (: 0 u64)]
+          (while (< (load at) n)
+            (let [(mut run) (Range :location (: 0 u64) :length (: 0 u64))
+                  found (msg (ptr i8) parsed (sel c"attributesAtIndex:effectiveRange:") [u64 (ptr Range)] (load at) (mut run))
+                  intent (p/cast i64 (store/value found c"NSInlinePresentationIntent"))
+                  link (store/get found c"NSLink")
+                  span (load run)
+                  bold (!= (& intent STRONG) 0)
+                  font (if (!= (& intent CODE) 0)
+                           (mono (- (.size look) 1.0) (if bold 0.3 0.0))
+                           (ui-font-exact (.size look) (if bold 0.4 (.weight look))))
+                  shaped (if (!= (& intent EMPHASIZED) 0)
+                             (msg (ptr i8) (msg (ptr i8) (class c"NSFontManager") (sel c"sharedFontManager") [])
+                                  (sel c"convertFont:toHaveTrait:") [(ptr i8) u64] font (: 1 u64))
+                             font)]
+              (msg i64 out (sel c"addAttribute:value:range:") [(ptr i8) (ptr i8) Range] (ns c"NSFont") shaped span)
+              (when (!= (& intent CODE) 0)
+                (msg i64 out (sel c"addAttribute:value:range:") [(ptr i8) (ptr i8) Range] (ns c"NSColor") (.code look) span) (do))
+              (when (!= (& intent STRUCK) 0)
+                (msg i64 out (sel c"addAttribute:value:range:") [(ptr i8) (ptr i8) Range] (ns c"NSStrikethrough")
+                     (store/number 1.0) span) (do))
+              (when (!= (p/cast i64 link) 0)
+                (msg i64 out (sel c"addAttribute:value:range:") [(ptr i8) (ptr i8) Range] (ns c"NSLink") link span) (do))
+              (set! at (+ (.location span) (.length span)))
+              (when (= (.length span) (: 0 u64)) (set! at n))))
+          (release parsed)
+          out))))
+
+(defn starts? [(text (ptr i8)) (prefix (ptr i8))] (-> bool)
+  (!= (msg i8 text (sel c"hasPrefix:") [(ptr i8)] (ns prefix)) (: 0 i8)))
+
+(defn trimmed [(text (ptr i8))] (-> (ptr i8))
+  (msg (ptr i8) text (sel c"stringByTrimmingCharactersInSet:") [(ptr i8)]
+       (msg (ptr i8) (class c"NSCharacterSet") (sel c"whitespaceCharacterSet") [])))
+
+;;; How far LINE is indented, in spaces.
+(defn indent-of [(line (ptr i8))] (-> i64)
+  (- (p/cast i64 (msg u64 line (sel c"length") [])) (p/cast i64 (msg u64 (trimmed line) (sel c"length") []))))
+
+;;; The text after a list item's marker, or nil if LINE isn't one. Numbers are kept.
+(defn item-text [(line (ptr i8))] (-> (ptr i8))
+  (let [t (trimmed line)
+        number (msg Range t (sel c"rangeOfString:options:") [(ptr i8) u64] (ns c"^[0-9]{1,3}[.)] ") (: 1024 u64))]
+    (cond (or (starts? t c"- ") (starts? t c"* ") (starts? t c"+ "))
+            (u/append (ns c"•\t") (msg (ptr i8) t (sel c"substringFromIndex:") [u64] (: 2 u64)))
+          (!= (.location number) (: 9223372036854775807 u64))
+            (u/append (u/append (msg (ptr i8) t (sel c"substringToIndex:") [u64] (- (.length number) (: 1 u64))) (ns c"\t"))
+                      (msg (ptr i8) t (sel c"substringFromIndex:") [u64] (.length number)))
+          :else (nil))))
+
+;;; TEXT in LOOK, its first paragraph BEFORE points below what came before it.
+(defn markdown [(text (ptr i8)) (look Look) (before f64) (muted (ptr i8)) (shade (ptr i8))] (-> (ptr i8))
+  (let [out (msg (ptr i8) (new c"NSMutableAttributedString") (sel c"autorelease") [])
+        lines (msg (ptr i8) text (sel c"componentsSeparatedByString:") [(ptr i8)] (ns c"\n"))
+        (mut code) false
+        ;; Whether a blank line came since the last paragraph, which then gets a gap.
+        (mut gap) true
+        (mut first) true]
+    (for [i 0 (store/count lines)]
+      (let [line (store/at lines i) t (trimmed line)
+            space (cond (load first) before (load gap) 8.0 :else 2.0)
+            fence (starts? t c"```")
+            item (item-text line)]
+        ;; What follows a block of code is a new paragraph; what comes before keeps its own gap.
+        (cond fence (do (set! code (not (load code))) (when (not (load code)) (set! gap true)))
+              (load code)
+                (let [style (paragraph (cond (load first) before (load gap) 8.0 :else 0.0) 10.0 10.0)
+                      font (attributes (mono (- (.size look) 1.5) 0.0) (.color look) style)
+                      piece (plain line font)]
+                  ;; Only the code is shaded, not the end of the line before it.
+                  (when (not (load first)) (add! out (plain (ns c"\n") font)))
+                  (msg i64 piece (sel c"addAttribute:value:range:") [(ptr i8) (ptr i8) Range] (ns c"NSBackgroundColor") shade
+                       (Range :location (: 0 u64) :length (msg u64 piece (sel c"length") [])))
+                  (add! out piece)
+                  (set! first false) (set! gap false))
+              (= (msg u64 t (sel c"length") []) (: 0 u64)) (set! gap true)
+              :else
+                (let [heading (starts? t c"#")
+                      quote (starts? t c">")
+                      table (starts? t c"|")
+                      depth (p/cast f64 (/ (indent-of line) 2))
+                      style (cond (not (= (p/cast i64 item) 0)) (paragraph space (+ 18.0 (* 16.0 depth)) (* 16.0 depth))
+                                  quote (paragraph space 12.0 12.0)
+                                  :else (paragraph space 0.0 0.0))
+                      body (cond heading (trimmed (msg (ptr i8) t (sel c"stringByTrimmingCharactersInSet:") [(ptr i8)]
+                                                       (msg (ptr i8) (class c"NSCharacterSet") (sel c"characterSetWithCharactersInString:") [(ptr i8)] (ns c"#"))))
+                                 quote (trimmed (msg (ptr i8) t (sel c"substringFromIndex:") [u64] (: 1 u64)))
+                                 (not (= (p/cast i64 item) 0)) item
+                                 :else t)
+                      shown (cond heading (inline body (Look :size (+ (.size look) 1.0) :weight 0.5 :color (.color look) :code (.code look)) style)
+                                  quote (inline body (Look :size (.size look) :weight (.weight look) :color muted :code (.code look)) style)
+                                  table (plain t (attributes (mono (- (.size look) 1.5) 0.0) (.color look) style))
+                                  :else (inline body look style))]
+                  (when (not (load first)) (add! out (plain (ns c"\n") (attributes (ui-font-exact (.size look) 0.0) (.color look) style))))
+                  (add! out shown)
+                  (set! first false) (set! gap false)))))
+    out))

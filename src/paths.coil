@@ -1,0 +1,89 @@
+(module lith.paths)
+(import "lith.native" :use *)
+(import "lith.runtime" :as runtime)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "coil.os" :as os)
+
+(extern open :cc (cc/C) [(ptr i8) i32 ...] (-> i32))
+
+(extern flock :cc (cc/C) [i32 i32] (-> i32))
+(extern ftruncate :cc (cc/C) [i32 i64] (-> i32))
+(extern write :cc (cc/C) [i32 (ptr i8) u64] (-> isize))
+(extern close :cc (cc/C) [i32] (-> i32))
+(extern getpid :cc (cc/C) [] (-> i32))
+(extern snprintf :cc (cc/C) [(ptr i8) u64 (ptr i8) ...] (-> i32))
+
+(const EWOULDBLOCK 35)
+
+(defn root [] (-> (ptr i8))
+  (let [override (getenv c"LITH_DATA_DIR")]
+    (if (= (p/cast i64 override) 0)
+        (msg (ptr i8)
+             (ns c"~/Library/Application Support/Lith")
+             (sel c"stringByExpandingTildeInPath")
+             [])
+        (ns override))))
+
+(defn json-file? [(name (ptr i8))] (-> bool)
+  (!= (msg i8 (msg (ptr i8) name (sel c"pathExtension") []) (sel c"isEqualToString:") [(ptr i8)] (ns c"json")) (: 0 i8)))
+
+(defn setup! [] (-> bool)
+  (let [base (root)
+        run (runtime/join base c"runtime")]
+    (runtime/make-dir! base)
+    (runtime/make-dir! run)
+    (runtime/make-dir! (runtime/join run c"build"))
+    (runtime/make-dir! (runtime/join run c"config"))
+    (when (not (runtime/exists? (runtime/join run c"config/ghostty")))
+      (runtime/copy! (runtime/resource c"config/ghostty")
+                     (runtime/join run c"config/ghostty"))
+      0)
+    (runtime/make-dir! (runtime/join base c"themes"))
+    ;; Install each bundled theme not yet present; never overwrite one the user may have edited.
+    (let [bundled (runtime/resource c"themes")
+          names (msg (ptr i8) (runtime/files) (sel c"contentsOfDirectoryAtPath:error:") [(ptr i8) (ptr i8)] bundled (nil))
+          n (if (= (p/cast i64 names) 0) 0 (msg i64 names (sel c"count") []))]
+      (for [i 0 n]
+        (let [name (msg (ptr i8) names (sel c"objectAtIndex:") [i64] i)
+              dest (msg (ptr i8) (runtime/join base c"themes") (sel c"stringByAppendingPathComponent:") [(ptr i8)] name)]
+          (when (and (json-file? name) (not (runtime/exists? dest)))
+            (runtime/copy! (msg (ptr i8) bundled (sel c"stringByAppendingPathComponent:") [(ptr i8)] name) dest)
+            0))))
+    (let [ghostty (runtime/resource c"ghostty")]
+      (when (!= (p/cast i64 ghostty) 0) (setenv c"GHOSTTY_RESOURCES_DIR" (utf8 ghostty) 1) (do)))
+    (!= (msg i8
+             (runtime/files)
+             (sel c"changeCurrentDirectoryPath:")
+             [(ptr i8)]
+             run)
+        (: 0 i8))))
+
+;;; Held by the running app and gone with it, however it ends. Data directories are separate,
+;;; so each can have a Lith of its own.
+(defn lock-file [] (-> (ptr i8)) (runtime/join (root) c"workspace.lock"))
+
+;;; UNUSABLE is a folder that can't be written, or a disk without locks.
+(defsum Lock (Held) (Taken) (Unusable))
+
+;;; Take the lock, and write this process's number in its file.
+(defn lock! [] (-> Lock)
+  ;; O_RDWR | O_CREAT | O_CLOEXEC, and LOCK_EX | LOCK_NB.
+  (let [fd (open (utf8 (lock-file)) 16777730 (: 384 i32))]
+    (cond (< fd (: 0 i32)) (Unusable)
+          (= (flock fd 6) (: 0 i32))
+            (let [(mut text) (zeroed (array i8 32))
+                  out (p/cast (ptr i8) (mut text))]
+              (snprintf out (: 32 u64) c"%d\n" (getpid))
+              (ftruncate fd 0)
+              (write fd out (strlen out))
+              (Held))
+          :else
+            (let [taken (= (os/errno) EWOULDBLOCK)]
+              (close fd)
+              (if taken (Taken) (Unusable))))))
+
+;;; The process number in the lock's file, or 0. It can be of a Lith that is gone.
+(defn lock-holder [] (-> i32)
+  (let [text (runtime/read-text (lock-file))]
+    (if (= (p/cast i64 text) 0) (: 0 i32) (msg i32 text (sel c"intValue") []))))

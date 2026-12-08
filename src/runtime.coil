@@ -1,0 +1,96 @@
+(module lith.runtime)
+(import "coil.cc" :as cc)
+(import "lith.native" :use *)
+(import "coil.primitive" :as p)
+
+;;; PROC_ALL_PIDS as the first argument. What it gives back is in bytes.
+(extern proc_listpidspath :cc (cc/C) [u32 u32 (ptr i8) u32 (ptr i8) i32] (-> i32))
+
+;;; How many processes have the file at PATH open or run it, with up to 64 of them in PIDS.
+(defn users! [(path (ptr i8)) (pids (mut (array i32 64)))] (-> i64)
+  (let [bytes (proc_listpidspath (: 1 u32) (: 0 u32) (utf8 path) (: 0 u32) (p/cast (ptr i8) pids) (: 256 i32))]
+    (if (< bytes (: 0 i32)) 0 (/ (p/cast i64 bytes) 4))))
+
+(defn in-use? [(path (ptr i8))] (-> bool)
+  (let [(mut pids) (zeroed (array i32 64))] (> (users! path (mut pids)) 0)))
+
+(defn files [] (-> (ptr i8))
+  (msg (ptr i8) (class c"NSFileManager") (sel c"defaultManager") []))
+
+(defn exists? [(path (ptr i8))] (-> bool)
+  (and (!= (p/cast i64 path) 0)
+       (!= (msg i8 (files) (sel c"fileExistsAtPath:") [(ptr i8)] path) (: 0 i8))))
+
+(defn join [(dir (ptr i8)) (name (ptr i8))] (-> (ptr i8))
+  (msg (ptr i8)
+       dir
+       (sel c"stringByAppendingPathComponent:")
+       [(ptr i8)]
+       (ns name)))
+
+(defn development-root [] (-> (ptr (ptr i8)))
+  (p/alloc-static (ptr i8)))
+
+(defn remember-launch-directory! [] (-> void)
+  (let [cwd (msg (ptr i8) (files) (sel c"currentDirectoryPath") [])]
+    (when (exists? (join cwd c"Coil.toml"))
+      (set! (development-root) (msg (ptr i8) cwd (sel c"copy") [])))))
+
+(defn development-path [(name (ptr i8))] (-> (ptr i8))
+  (join (load (development-root)) name))
+
+(defn resource [(name (ptr i8))] (-> (ptr i8))
+  (let [bundle (msg (ptr i8) (class c"NSBundle") (sel c"mainBundle") [])
+        bundled (join (msg (ptr i8) bundle (sel c"resourcePath") []) name)]
+    (if (exists? bundled) bundled
+      (let [relative
+              (cond (!= (msg i8 (ns name) (sel c"isEqualToString:") [(ptr i8)] (ns c"runtime.js")) (: 0 i8))
+                      (ns c"sdk/runtime.js")
+                    (!= (msg i8 (ns name) (sel c"isEqualToString:") [(ptr i8)] (ns c"ghostty")) (: 0 i8))
+                      (ns c"build/ghostty/share/ghostty")
+                    (!= (msg i8 (ns name) (sel c"hasPrefix:") [(ptr i8)] (ns c"extensions/")) (: 0 i8))
+                      (msg (ptr i8) (ns c"build") (sel c"stringByAppendingPathComponent:") [(ptr i8)] (ns name))
+                    :else (ns name))
+            path (development-path (utf8 relative))]
+        (if (exists? path) path (nil))))))
+
+(defn copy! [(from (ptr i8)) (to (ptr i8))] (-> bool)
+  (and (!= (p/cast i64 from) 0) (!= (p/cast i64 to) 0)
+       (!= (msg i8
+           (files)
+           (sel c"copyItemAtPath:toPath:error:")
+           [(ptr i8) (ptr i8) (ptr i8)]
+           from
+           to
+           (nil))
+      (: 0 i8))))
+
+(defn remove! [(path (ptr i8))] (-> void)
+  (msg i8
+       (files)
+       (sel c"removeItemAtPath:error:")
+       [(ptr i8) (ptr i8)]
+       path
+       (nil))
+  (do))
+
+(defn make-dir! [(path (ptr i8))] (-> bool)
+  (!= (msg i8
+           (files)
+           (sel c"createDirectoryAtPath:withIntermediateDirectories:attributes:error:")
+           [(ptr i8) i8 (ptr i8) (ptr i8)]
+           path
+           (: 1 i8)
+           (nil)
+           (nil))
+      (: 0 i8)))
+
+(defn read-text [(path (ptr i8))] (-> (ptr i8))
+  (msg (ptr i8)
+       (class c"NSString")
+       (sel c"stringWithContentsOfFile:encoding:error:")
+       [(ptr i8) u64 (ptr i8)]
+       path
+       (: 4 u64)
+       (nil)))
+

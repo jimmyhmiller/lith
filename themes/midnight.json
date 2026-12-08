@@ -1,0 +1,36 @@
+{
+  "id": "Midnight",
+  "appearance": "dark",
+  "fontSize": 13,
+  "colors": {
+    "canvas": "#101326",
+    "sidebar": "#171b33",
+    "surface": "#202641",
+    "text": "#e0e7ff",
+    "muted": "#9daacb",
+    "accent": "#b9a2f3",
+    "border": "#384568",
+    "terminalBackground": "#101326",
+    "terminalForeground": "#e0e7ff",
+    "terminalCursor": "#b9a2f3",
+    "terminalSelection": "#423b66"
+  },
+  "terminalPalette": [
+    "#1b2329",
+    "#e06c75",
+    "#98c379",
+    "#e5c07b",
+    "#61afef",
+    "#c678dd",
+    "#56b6c2",
+    "#dce5e7",
+    "#59646e",
+    "#f08a91",
+    "#b4d88c",
+    "#f0d396",
+    "#83c3f7",
+    "#dba0ec",
+    "#80ccd3",
+    "#ffffff"
+  ]
+}

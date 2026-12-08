@@ -1,0 +1,67 @@
+{
+  "id": "Phosphor",
+  "appearance": "dark",
+  "fontSize": 13,
+  "colors": {
+    "canvas": "#030803",
+    "sidebar": "#061006",
+    "surface": "#081408",
+    "text": "#7CFF6B",
+    "muted": "#3E9A36",
+    "accent": "#C6FF4D",
+    "border": "#1C4A18",
+    "toolbar": "#061006",
+    "paneHeader": "#0B1D0A",
+    "paneHeaderActive": "#123311",
+    "selection": "#7CFF6B26",
+    "groupOutline": "#7CFF6B",
+    "groupFill": "#7CFF6B0D",
+    "canvasShadow": "#7CFF6B",
+    "terminalBackground": "#020A02",
+    "terminalForeground": "#7CFF6B",
+    "terminalCursor": "#C6FF4D",
+    "terminalSelection": "#1F5A1A"
+  },
+  "terminalPalette": [
+    "#031003",
+    "#FF5C4D",
+    "#7CFF6B",
+    "#E8FF5C",
+    "#4DD9A8",
+    "#9CFF8A",
+    "#5CFFC8",
+    "#B8FFB0",
+    "#2E6B28",
+    "#FF8A7A",
+    "#A8FF9A",
+    "#F2FF8F",
+    "#7AF0C4",
+    "#C2FFB3",
+    "#8FFFDC",
+    "#E6FFE0"
+  ],
+  "metrics": {
+    "paneCornerRadius": 0,
+    "paneBorderWidth": 1,
+    "paneHeaderHeight": 28,
+    "sidebarRowHeight": 24,
+    "sidebarSelectionRadius": 0,
+    "groupOutlineRadius": 0,
+    "groupOutlineWidth": 1,
+    "groupBadgeRadius": 0
+  },
+  "fonts": {
+    "ui": {
+      "family": "Menlo",
+      "size": 12
+    },
+    "terminal": {
+      "family": "Andale Mono"
+    }
+  },
+  "terminal": {
+    "cursorStyle": "block",
+    "paddingX": 10,
+    "paddingY": 8
+  }
+}

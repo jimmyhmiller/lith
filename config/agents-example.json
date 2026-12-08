@@ -1,0 +1,27 @@
+{
+  "help": [
+    "Add agents to the list below. Lith offers the ones it finds installed.",
+    "program is looked for on your shell's PATH. command is run by your shell, in the project's folder, with no terminal.",
+    "If the agent speaks the Agent Client Protocol, set speaks to acp. Lith then talks to it: you can reply, and it can ask before it does something.",
+    "Without speaks, Lith shows what the command prints as the answer, and a reply runs it again with the conversation so far.",
+    "In command, Lith fills in {prompt}, what you asked, already quoted. {request} is the same with a sentence saying where Lith's guide is.",
+    "{guide} is the path of that guide, {instructions} the sentence on its own, and {plugins} the folder plugins are made in.",
+    "An agent with the id claude, codex, gemini or opencode replaces the one Lith knows. speaks can also be claude or codex, for those programs started another way.",
+    "history is optional. With it Lith can see how much you use the agent: a file of JSON lines, and the key of each one's time."
+  ],
+  "example": {
+    "id": "mine",
+    "name": "My Agent",
+    "program": "my-agent",
+    "speaks": "acp",
+    "command": "my-agent --acp"
+  },
+  "plain-example": {
+    "id": "plain",
+    "name": "Plain Agent",
+    "program": "plain-agent",
+    "command": "plain-agent --prompt {request}",
+    "history": {"file": "~/.plain-agent/history.jsonl", "time": "timestamp"}
+  },
+  "agents": []
+}

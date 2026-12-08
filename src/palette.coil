@@ -1,0 +1,202 @@
+(module lith.palette)
+(import "lith.native" :use *)
+(import "lith.storage" :as store)
+(import "lith.util" :as u)
+(import "lith.theme" :as theme)
+(import "coil.primitive" :as p)
+(import "coil.math" :use [min max])
+;;; AGENTS are who to offer what is typed to, the one to use first. Each has an id and a
+;;; name. A choice leaves its tag in PENDING, and for an agent what was asked, and of which.
+(defstruct Palette [(window (ptr i8)) (input (ptr i8)) (table (ptr i8)) (hint (ptr i8)) (delegate (ptr i8)) (entries (ptr i8)) (matches (ptr i8)) (pending i64)
+                    (agents (ptr i8)) (prompt (ptr i8)) (agent (ptr i8)) (panes bool)
+                    ;; What the rows are for.
+                    (query (ptr i8))])
+;;; The tag of handing what was typed to an agent.
+(const ASK 60)
+(defn state [] (-> (ptr Palette)) (p/alloc-static Palette))
+(defn dismiss! [] (-> void)
+  (msg i64 (.window (state)) (sel c"orderOut:") [(ptr i8)] (nil)) (do))
+;;; Case-insensitive subsequence matching supports abbreviated command names.
+(defn matches? [(title (ptr i8)) (query (ptr i8))] (-> bool)
+  (let [t (msg (ptr i8) title (sel c"lowercaseString") []) q (msg (ptr i8) query (sel c"lowercaseString") [])
+        (mut pos) 0 n (msg u64 q (sel c"length") [])]
+    (for [i 0 (msg i64 t (sel c"length") [])]
+      (when (and (< (p/cast u64 (load pos)) n)
+                 (= (msg u16 t (sel c"characterAtIndex:") [u64] (p/cast u64 i))
+                    (msg u16 q (sel c"characterAtIndex:") [u64] (p/cast u64 (load pos)))))
+        (set! pos (+ (load pos) 1))))
+    (= (p/cast u64 (load pos)) n)))
+(const NO-MATCH 5)
+;;; Whether each word of QUERY starts a word of TITLE, in any order, so "close pane" finds
+;;; "Pane: Close".
+(defn words-match? [(title (ptr i8)) (query (ptr i8))] (-> bool)
+  (let [spaced (u/append (ns c" ") title)
+        words (msg (ptr i8) query (sel c"componentsSeparatedByString:") [(ptr i8)] (ns c" "))
+        (mut all) true]
+    (for [i 0 (store/count words)]
+      (when (= (msg i8 spaced (sel c"containsString:") [(ptr i8)] (u/append (ns c" ") (store/at words i))) (: 0 i8))
+        (set! all false)))
+    (load all)))
+(defn rank [(title (ptr i8)) (query (ptr i8))] (-> i64)
+  (let [t (msg (ptr i8) title (sel c"lowercaseString") []) q (msg (ptr i8) query (sel c"lowercaseString") [])]
+    (cond (= (msg u64 q (sel c"length") []) (: 0 u64)) 0
+      (u/equal? t q) 0
+      (!= (msg i8 t (sel c"hasPrefix:") [(ptr i8)] q) (: 0 i8)) 1
+      (!= (msg i8 t (sel c"containsString:") [(ptr i8)] q) (: 0 i8)) 2
+      (words-match? t q) 3
+      (matches? t q) 4 :else NO-MATCH)))
+;;; TEXT without any of CHARACTERS at either end.
+(defn trimmed [(text (ptr i8)) (characters (ptr i8))] (-> (ptr i8))
+  (msg (ptr i8) text (sel c"stringByTrimmingCharactersInSet:") [(ptr i8)]
+       (msg (ptr i8) (class c"NSCharacterSet") (sel c"characterSetWithCharactersInString:") [(ptr i8)] (ns characters))))
+;;; Offer PROMPT to AGENT.
+(defn ask-entry [(agent (ptr i8)) (prompt (ptr i8))] (-> (ptr i8))
+  (let [d (store/dictionary)]
+    (store/put! d c"title" (u/append (u/append (ns c"Ask ") (store/get agent c"name")) (u/append (ns c": ") prompt)))
+    (store/put! d c"tag" (store/number (p/cast f64 ASK)))
+    (store/put! d c"prompt" prompt)
+    (when (store/kind? (store/get agent c"id") c"NSString") (store/put! d c"agent" (store/get agent c"id")) (do))
+    d))
+;;; What TYPED finds in ENTRIES, best first, with AGENTS to hand it to. Anything that is
+;;; plainly a command comes first. A sentence goes to the first agent ahead of commands that
+;;; only happen to contain its letters in order.
+(defn found [(entries (ptr i8)) (agents (ptr i8)) (typed (ptr i8))] (-> (ptr i8))
+  (let [prompt (trimmed typed c" \t\n")
+        ;; Dictation ends a phrase with a full stop.
+        query (trimmed typed c" \t\n.,!?…")
+        sentence (!= (msg i8 query (sel c"containsString:") [(ptr i8)] (ns c" ")) (: 0 i8))
+        asking (and (> (msg u64 query (sel c"length") []) (: 0 u64)) (> (store/count agents) 0))
+        out (store/array)
+        loose (store/array)]
+    (for [priority 0 NO-MATCH]
+      (for [i 0 (store/count entries)]
+        (let [d (store/at entries i)]
+          (when (= (rank (store/get d c"title") query) priority)
+            (store/add! (if (and sentence (= priority 4)) loose out) d) (do)))))
+    (when asking (store/add! out (ask-entry (store/at agents 0) prompt)) (do))
+    (for [i 0 (store/count loose)] (store/add! out (store/at loose i)) (do))
+    (when asking
+      (for [i 1 (store/count agents)] (store/add! out (ask-entry (store/at agents i) prompt)) (do)))
+    out))
+(defn result-row [(self (ptr i8)) (cmd (ptr i8)) (table (ptr i8)) (row i64)] (-> (ptr i8))
+  (msg (ptr i8) (new c"LithSourceRow") (sel c"autorelease") []))
+(defn typed [] (-> (ptr i8))
+  ;; The field's own value leaves out text still being composed, as dictation's is.
+  (let [editor (msg (ptr i8) (.input (state)) (sel c"currentEditor") [])]
+    (msg (ptr i8) (msg (ptr i8) (if (= (p/cast i64 editor) 0) (.input (state)) editor)
+                       (if (= (p/cast i64 editor) 0) (sel c"stringValue") (sel c"string")) [])
+         (sel c"copy") [])))
+(defn filter! [] (-> void)
+  (let [s (state) query (typed)]
+    (release (.query s)) (set! (.query s) query)
+    (msg i64 (.matches s) (sel c"setArray:") [(ptr i8)] (found (.entries s) (.agents s) query))
+    (msg i64 (.table s) (sel c"reloadData") [])
+    (when (> (store/count (.matches s)) 0)
+      (msg i64 (.table s) (sel c"selectRowIndexes:byExtendingSelection:") [(ptr i8) i8]
+        (msg (ptr i8) (class c"NSIndexSet") (sel c"indexSetWithIndex:") [u64] 0) (: 0 i8)) (do))
+    (msg i64 (.hint s) (sel c"setStringValue:") [(ptr i8)]
+      (if (= (store/count (.matches s)) 0) (ns (if (.panes s) c"No matching panes" c"No matching commands. To ask an agent, install Claude Code or Codex."))
+          (indexed-string c"↑ ↓ to navigate · Return to run · Esc to dismiss     " (store/count (.matches s)) c" results"))) (do)))
+(defn changed [(self (ptr i8)) (cmd (ptr i8)) (note (ptr i8))] (-> void) (filter!))
+(defn count-rows [(self (ptr i8)) (cmd (ptr i8)) (table (ptr i8))] (-> i64) (store/count (.matches (state))))
+(defn cell [(self (ptr i8)) (cmd (ptr i8)) (table (ptr i8)) (column (ptr i8)) (row i64)] (-> (ptr i8))
+  (let [d (store/at (.matches (state)) row) v (new c"NSTableCellView") sized (frame! v (rect 0.0 0.0 620.0 36.0))
+        text (label v (utf8 (store/get d c"title")) (rect 12.0 8.0 490.0 22.0) 13.0 false)
+        key (label v (utf8 (u/text (store/get d c"shortcut"))) (rect 510.0 8.0 90.0 22.0) 12.0 true)]
+    (msg i64 (msg (ptr i8) text (sel c"cell") []) (sel c"setLineBreakMode:") [i64] 4)
+    (theme/foreground! text c"text") (theme/foreground! key c"muted")
+    (msg i64 key (sel c"setAlignment:") [i64] 2)
+    (msg i64 v (sel c"setTextField:") [(ptr i8)] text)
+    (msg (ptr i8) v (sel c"autorelease") [])))
+(defn run! [] (-> void)
+  (let [s (state) row (msg i64 (.table s) (sel c"selectedRow") [])]
+    (when (and (>= row 0) (< row (store/count (.matches s))))
+      (let [chosen (store/at (.matches s) row)]
+        (release (.prompt s)) (set! (.prompt s) (u/retain (store/get chosen c"prompt")))
+        (release (.agent s)) (set! (.agent s) (u/retain (store/get chosen c"agent")))
+        (set! (.pending s) (p/cast i64 (store/value chosen c"tag"))))
+      (dismiss!))))
+(defn clicked [(self (ptr i8)) (cmd (ptr i8)) (sender (ptr i8))] (-> void) (run!))
+(defn command [(self (ptr i8)) (cmd (ptr i8)) (control (ptr i8)) (editor (ptr i8)) (selector (ptr i8))] (-> i8)
+  (cond (= (p/cast i64 selector) (p/cast i64 (sel c"cancelOperation:"))) (do (dismiss!) (: 1 i8))
+        (= (p/cast i64 selector) (p/cast i64 (sel c"insertNewline:"))) (do (run!) (: 1 i8))
+        (or (= (p/cast i64 selector) (p/cast i64 (sel c"moveDown:"))) (= (p/cast i64 selector) (p/cast i64 (sel c"moveUp:"))))
+          (let [s (state) n (store/count (.matches s))
+                next (max 0 (min (- n 1) (+ (msg i64 (.table s) (sel c"selectedRow") [])
+                         (if (= (p/cast i64 selector) (p/cast i64 (sel c"moveDown:"))) 1 -1))))]
+            (when (> n 0)
+              (msg i64 (.table s) (sel c"selectRowIndexes:byExtendingSelection:") [(ptr i8) i8]
+                (msg (ptr i8) (class c"NSIndexSet") (sel c"indexSetWithIndex:") [u64] (p/cast u64 next)) (: 0 i8))
+              (msg i64 (.table s) (sel c"scrollRowToVisible:") [i64] next) (do)) (: 1 i8))
+        :else (: 0 i8)))
+(defn resigned [(self (ptr i8)) (cmd (ptr i8)) (note (ptr i8))] (-> void) (dismiss!))
+(defn setup! [] (-> void)
+  (let [s (state) cls (objc_allocateClassPair (class c"NSObject") c"LithPaletteDelegate" 0)]
+    (method! cls c"controlTextDidChange:" (p/cast (ptr i8) (fnptr-of changed)) c"v@:@")
+    (method! cls c"control:textView:doCommandBySelector:" (p/cast (ptr i8) (fnptr-of command)) c"c@:@@:")
+    (method! cls c"numberOfRowsInTableView:" (p/cast (ptr i8) (fnptr-of count-rows)) c"q@:@")
+    (method! cls c"tableView:viewForTableColumn:row:" (p/cast (ptr i8) (fnptr-of cell)) c"@@:@@q")
+    (method! cls c"tableView:rowViewForRow:" (p/cast (ptr i8) (fnptr-of result-row)) c"@@:@q")
+    (method! cls c"run:" (p/cast (ptr i8) (fnptr-of clicked)) c"v@:@")
+    (method! cls c"windowDidResignKey:" (p/cast (ptr i8) (fnptr-of resigned)) c"v@:@")
+    (objc_registerClassPair cls)
+    (set! (.delegate s) (new c"LithPaletteDelegate"))
+    (set! (.matches s) (new c"NSMutableArray"))
+    (set! (.window s) (msg (ptr i8) (msg (ptr i8) (class c"NSPanel") (sel c"alloc") [])
+      (sel c"initWithContentRect:styleMask:backing:defer:") [Rect u64 u64 i8] (rect 200.0 200.0 660.0 410.0) 1 2 (: 0 i8)))
+    (msg i64 (.window s) (sel c"setReleasedWhenClosed:") [i8] (: 0 i8))
+    (msg i64 (.window s) (sel c"setTitle:") [(ptr i8)] (ns c"Command Palette"))
+    (msg i64 (.window s) (sel c"setDelegate:") [(ptr i8)] (.delegate s))
+    (let [root (msg (ptr i8) (.window s) (sel c"contentView") []) scroll (new c"NSScrollView")
+          column (msg (ptr i8) (msg (ptr i8) (class c"NSTableColumn") (sel c"alloc") []) (sel c"initWithIdentifier:") [(ptr i8)] (ns c"command"))]
+      (set! (.input s) (new c"NSSearchField")) (frame! (.input s) (rect 16.0 356.0 628.0 36.0))
+      (msg i64 (.input s) (sel c"setDelegate:") [(ptr i8)] (.delegate s))
+      (msg i64 (.input s) (sel c"setSendsSearchStringImmediately:") [i8] (: 1 i8))
+      (msg i64 root (sel c"addSubview:") [(ptr i8)] (.input s))
+      (set! (.table s) (new c"NSTableView"))
+      (msg i64 column (sel c"setWidth:") [f64] 628.0)
+      (msg i64 (.table s) (sel c"addTableColumn:") [(ptr i8)] column) (release column)
+      (msg i64 (.table s) (sel c"setHeaderView:") [(ptr i8)] (nil))
+      (msg i64 (.table s) (sel c"setRowHeight:") [f64] 36.0)
+      (msg i64 (.table s) (sel c"setStyle:") [i64] 2)
+      (msg i64 (.table s) (sel c"setDelegate:") [(ptr i8)] (.delegate s))
+      (msg i64 (.table s) (sel c"setDataSource:") [(ptr i8)] (.delegate s))
+      (msg i64 (.table s) (sel c"setTarget:") [(ptr i8)] (.delegate s))
+      (msg i64 (.table s) (sel c"setAction:") [(ptr i8)] (sel c"run:"))
+      (frame! scroll (rect 12.0 38.0 636.0 306.0))
+      (msg i64 scroll (sel c"setDocumentView:") [(ptr i8)] (.table s))
+      (msg i64 scroll (sel c"setHasVerticalScroller:") [i8] (: 1 i8))
+      (msg i64 root (sel c"addSubview:") [(ptr i8)] scroll)
+      (set! (.hint s) (label root c"" (rect 20.0 10.0 620.0 20.0) 11.0 true)) (release scroll) (do))))
+(defn open? [] (-> bool)
+  (and (!= (p/cast i64 (.window (state))) 0) (!= (msg i8 (.window (state)) (sel c"isVisible") []) (: 0 i8))))
+;;; Text still being composed changes the field without its delegate being told.
+(defn pump! [] (-> void)
+  (when (open?)
+    (let [now (typed)]
+      (when (not (u/equal? now (.query (state)))) (filter!))
+      (release now) (do))))
+;;; Offer what is typed to AGENTS.
+(defn agents! [(agents (ptr i8))] (-> void)
+  (let [s (state)]
+    (u/retain agents) (release (.agents s)) (set! (.agents s) agents)
+    (msg i64 (.input s) (sel c"setPlaceholderString:") [(ptr i8)]
+         (cond (.panes s) (ns c"Go to pane…")
+               (> (store/count agents) 0)
+                 (u/append (u/append (ns c"Type a command, or tell ") (store/get (store/at agents 0) c"name")) (ns c" what to do…"))
+               :else (ns c"Type a command…")))
+    (do)))
+(defn open! [(parent (ptr i8)) (entries (ptr i8)) (agents (ptr i8)) (panes bool)] (-> void)
+  (let [s (state)]
+    (when (= (p/cast i64 (.window s)) 0) (setup!))
+    (release (.entries s)) (set! (.entries s) (u/retain entries)) (set! (.pending s) 0)
+    (msg i64 (.window s) (sel c"setAppearance:") [(ptr i8)] (msg (ptr i8) parent (sel c"appearance") []))
+    (msg i64 (.window s) (sel c"setBackgroundColor:") [(ptr i8)] (theme/color-of c"surface"))
+    (msg i64 (.table s) (sel c"setBackgroundColor:") [(ptr i8)] (theme/color-of c"surface"))
+    (theme/foreground! (.hint s) c"muted")
+    (set! (.panes s) panes) (agents! agents)
+    (msg i64 (.input s) (sel c"setStringValue:") [(ptr i8)] (ns c"")) (filter!)
+    (let [r (msg Rect parent (sel c"frame") [])]
+      (msg i64 (.window s) (sel c"setFrameOrigin:") [Point] (Point :x (+ (.x r) (/ (- (.w r) 660.0) 2.0)) :y (+ (.y r) (.h r) -500.0))) (do))
+    (msg i64 (.window s) (sel c"makeKeyAndOrderFront:") [(ptr i8)] (nil))
+    (msg i8 (.window s) (sel c"makeFirstResponder:") [(ptr i8)] (.input s)) (do)))

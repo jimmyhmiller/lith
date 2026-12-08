@@ -1,0 +1,18 @@
+{
+  "python": ".venv/bin/python",
+  "app": "app:app",
+  "initialRequest": {"method": "GET", "path": "/collection"},
+  "examples": {
+    "GET /lab/<mode>": [
+      {"path": "/lab/routes"},
+      {"path": "/lab/query"},
+      {"path": "/lab/benchmark"}
+    ],
+    "GET /static/<path:filename>": {"path": "/static/style.css"},
+    "GET /api/query": {
+      "query_string": {
+        "q": "{\"select\": [\"name\", \"family\", \"quantity\"], \"order\": \"quantity\"}"
+      }
+    }
+  }
+}

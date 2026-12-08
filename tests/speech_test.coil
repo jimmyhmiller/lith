@@ -1,0 +1,226 @@
+(module lith.speech-test)
+(import "lith.speech-engine" :as engine)
+(import "lith.speech-talk" :as talk)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern strcmp :cc (cc/C) [(ptr i8) (ptr i8)] (-> i32))
+(extern malloc :cc (cc/C) [u64] (-> (ptr i8)))
+(extern memcpy :cc (cc/C) [(ptr i8) (ptr i8) u64] (-> (ptr i8)))
+(extern snprintf :cc (cc/C) [(ptr i8) u64 (ptr i8) ...] (-> i32))
+
+(defn same? [(a (ptr i8)) (b (ptr i8))] (-> bool) (= (strcmp a b) (: 0 i32)))
+
+;;; "Words" that say how long the audio was, in tenths of a second.
+(defn fake-decode [(samples (ptr f32)) (count i64)] (-> (ptr i8))
+  (let [out (malloc (: 32 u64))]
+    (snprintf out (: 32 u64) c"%lld" (/ count 1600))
+    out))
+
+;;; Hears nothing in exactly 1.8 or 0.7 seconds.
+(defn patchy-decode [(samples (ptr f32)) (count i64)] (-> (ptr i8))
+  (let [out (fake-decode samples count)]
+    (when (or (= count 28800) (= count 11200)) (set! out (: 0 i8)))
+    out))
+
+(defn failing-decode [(samples (ptr f32)) (count i64)] (-> (ptr i8)) (p/cast (ptr i8) 0))
+
+(export-c [patchy-decode :as "lith_test_patchy_decode"] [fake-decode :as "lith_test_decode"] [failing-decode :as "lith_test_failing_decode"])
+
+;;; Speak, or be quiet at LEVEL 0, for TENTHS of a second, 50 ms at a time as a microphone does.
+(defn say! [(l (ptr engine/Listener)) (tenths i64) (level f32)] (-> i64)
+  (let [(mut block) (zeroed (array f32 800))
+        samples (p/cast (ptr f32) (mut block))]
+    (for [i 0 800] (set! (index samples i) level))
+    (for [i 0 (* 2 tenths)] (engine/hear! l samples 800))
+    0))
+
+(defn expect! [(l (ptr engine/Listener)) (kind i64) (text (ptr i8))] (-> void)
+  (let [h (engine/listen! l)]
+    (assert (= (.kind h) kind))
+    (if (= (p/cast i64 text) 0) (assert (= (p/cast i64 (.text h)) 0)) (assert (same? (.text h) text)))))
+
+(defn none [] (-> (ptr i8)) (p/cast (ptr i8) 0))
+
+(deftest words-show-while-speaking-and-settle-after-a-pause
+  (let [(mut l) (engine/listener (fnptr-of fake-decode))]
+    (say! (mut l) 2 (: 0.3 f32))
+    (expect! (mut l) engine/NOTHING (none))
+    (say! (mut l) 2 (: 0.3 f32))
+    (expect! (mut l) engine/PREVIEW c"4")
+    ;; Nothing more until there is half a second more to go on.
+    (expect! (mut l) engine/NOTHING (none))
+    (assert (engine/unsettled? (mut l)))
+    (say! (mut l) 5 (: 0.3 f32))
+    (expect! (mut l) engine/PREVIEW c"9")
+    ;; The phrase keeps the quiet that ended it.
+    (say! (mut l) 8 (: 0.0 f32))
+    (expect! (mut l) engine/SETTLED c"16")
+    (assert (not (engine/unsettled? (mut l))))
+    (expect! (mut l) engine/NOTHING (none))))
+
+(deftest a-mark-in-a-word-waits-for-the-word-to-end
+  (let [(mut l) (engine/listener (fnptr-of fake-decode))]
+    (say! (mut l) 3 (: 0.3 f32))
+    (engine/mark! (mut l) 7)
+    (assert (engine/marks-waiting? (mut l)))
+    (say! (mut l) 2 (: 0.3 f32))
+    (assert (engine/marks-waiting? (mut l)))
+    (say! (mut l) 1 (: 0.0 f32))
+    (assert (not (engine/marks-waiting? (mut l))))
+    (expect! (mut l) engine/SETTLED c"6")
+    (let [h (engine/listen! (mut l))]
+      (assert (= (.kind h) engine/MARK))
+      (assert (= (.mark h) 7)))
+    ;; Speech goes on after it, as a phrase of its own.
+    (say! (mut l) 4 (: 0.3 f32))
+    (expect! (mut l) engine/PREVIEW c"4")))
+
+(deftest a-mark-waits-half-a-second-at-most
+  (let [(mut l) (engine/listener (fnptr-of fake-decode))]
+    (say! (mut l) 3 (: 0.3 f32))
+    (engine/mark! (mut l) 1)
+    (say! (mut l) 2 (: 0.3 f32)) (say! (mut l) 1 (: 0.1 f32)) (say! (mut l) 2 (: 0.3 f32))
+    ;; Cut at the quieter moment, which is not quiet.
+    (assert (engine/waiting? (mut (.items l))))
+    (expect! (mut l) engine/SETTLED c"5")
+    (expect! (mut l) engine/MARK (none))))
+
+(deftest a-mark-does-not-wait-for-audio-that-will-not-come
+  (let [(mut l) (engine/listener (fnptr-of fake-decode))]
+    (say! (mut l) 3 (: 0.3 f32))
+    (engine/mark! (mut l) 1) (engine/mark! (mut l) 2)
+    (engine/flush! (mut l))
+    (expect! (mut l) engine/SETTLED c"3")
+    (assert (= (.mark (engine/listen! (mut l))) 1))
+    (assert (= (.mark (engine/listen! (mut l))) 2))
+    (assert (not (engine/unsettled? (mut l))))))
+
+;;; What was shown after the speaker paused is final: nothing is decoded twice, so Return
+;;; after a pause has nothing to wait for.
+(deftest words-shown-in-a-pause-settle-without-another-decode
+  (let [(mut l) (engine/listener (fnptr-of fake-decode))]
+    (say! (mut l) 5 (: 0.3 f32))
+    (expect! (mut l) engine/PREVIEW c"5")
+    (say! (mut l) 2 (: 0.0 f32))
+    (expect! (mut l) engine/PREVIEW c"7")
+    (say! (mut l) 2 (: 0.0 f32))
+    (expect! (mut l) engine/NOTHING (none))
+    (engine/mark! (mut l) 1)
+    (expect! (mut l) engine/SETTLED c"7")
+    (expect! (mut l) engine/MARK (none))
+    ;; Speaking again after the pause needs a fresh look.
+    (say! (mut l) 5 (: 0.3 f32)) (expect! (mut l) engine/PREVIEW c"5")
+    (say! (mut l) 2 (: 0.0 f32)) (expect! (mut l) engine/PREVIEW c"7")
+    (say! (mut l) 1 (: 0.3 f32))
+    (engine/mark! (mut l) 2) (engine/flush! (mut l))
+    (expect! (mut l) engine/SETTLED c"8")
+    (engine/listener-free! (mut l))
+    (do)))
+
+(deftest words-on-show-are-not-lost-when-the-model-hears-nothing
+  (let [(mut l) (engine/listener (fnptr-of patchy-decode))]
+    (say! (mut l) 15 (: 0.3 f32))
+    (expect! (mut l) engine/PREVIEW c"15")
+    (say! (mut l) 3 (: 0.3 f32)) (engine/mark! (mut l) 1) (engine/flush! (mut l))
+    (expect! (mut l) engine/SETTLED c"15")
+    (expect! (mut l) engine/MARK (none))
+    ;; A moment's noise that looked like a word is taken back.
+    (say! (mut l) 4 (: 0.3 f32))
+    (expect! (mut l) engine/PREVIEW c"4")
+    (say! (mut l) 3 (: 0.3 f32)) (engine/mark! (mut l) 2) (engine/flush! (mut l))
+    (expect! (mut l) engine/SETTLED c"")
+    (engine/listener-free! (mut l))
+    (do)))
+
+(deftest a-mark-in-silence-comes-back-without-decoding-anything
+  (let [(mut l) (engine/listener (fnptr-of failing-decode))]
+    (say! (mut l) 20 (: 0.0 f32))
+    (engine/mark! (mut l) 1)
+    (assert (= (.kind (engine/listen! (mut l))) engine/MARK))
+    (assert (not (engine/unsettled? (mut l))))))
+
+(deftest a-breath-does-not-end-a-phrase
+  (let [(mut l) (engine/listener (fnptr-of fake-decode))]
+    (say! (mut l) 10 (: 0.3 f32))
+    (say! (mut l) 5 (: 0.0 f32))
+    (say! (mut l) 5 (: 0.3 f32))
+    (expect! (mut l) engine/PREVIEW c"20")))
+
+(deftest a-monologue-is-cut-at-its-quietest-moment
+  (let [(mut l) (engine/listener (fnptr-of fake-decode))]
+    (say! (mut l) 120 (: 0.3 f32))
+    (say! (mut l) 2 (: 0.05 f32))
+    (say! (mut l) 30 (: 0.3 f32))
+    (expect! (mut l) engine/SETTLED c"120")
+    (expect! (mut l) engine/PREVIEW c"31")))
+
+(deftest an-idle-microphone-keeps-only-the-last-second
+  (let [(mut l) (engine/listener (fnptr-of failing-decode))]
+    (say! (mut l) 160 (: 0.001 f32))
+    (assert (< (.len (.audio (.phrase l))) 33000))
+    (expect! (mut l) engine/NOTHING (none))))
+
+(deftest a-decode-that-fails-is-reported
+  (let [(mut l) (engine/listener (fnptr-of failing-decode))]
+    (say! (mut l) 4 (: 0.3 f32))
+    (expect! (mut l) engine/FAILED (none))))
+
+(deftest transcripts-are-one-tidy-line
+  (assert (same? (engine/flatten-text c"  one\n two  three ") c"one two three"))
+  (assert (same? (engine/flatten-text c"the weekend . And so , on") c"the weekend. And so, on"))
+  (assert (same? (engine/flatten-text c"a .5 inch") c"a .5 inch"))
+  (assert (same? (engine/flatten-text c"") c"")))
+
+(deftest wav-is-16-bit-mono-at-16-khz
+  (let [(mut samples) (zeroed (array f32 2))
+        data (p/cast (ptr f32) (mut samples))]
+    (set! (index data 0) (: 1.0 f32))
+    (set! (index data 1) (: 5.0 f32))
+    (let [wav (engine/encode-wav data 2)]
+      (assert (= (engine/byte-at wav 22) (: 1 u8)))
+      (assert (= (engine/byte-at wav 24) (: 128 u8)))
+      (assert (= (engine/byte-at wav 25) (: 62 u8)))
+      (assert (= (engine/byte-at wav 34) (: 16 u8)))
+      (assert (= (engine/byte-at wav 40) (: 4 u8)))
+      ;; Full scale, and too loud clamped to it.
+      (assert (= (engine/byte-at wav 45) (: 127 u8)))
+      (assert (= (engine/byte-at wav 47) (: 127 u8))))))
+
+(defn body [(response (ptr i8))] (-> (ptr i8))
+  (let [(mut copy) (zeroed (array i8 400))
+        bytes (p/cast (ptr i8) (mut copy))
+        size (snprintf bytes (: 400 u64) c"%s" response)
+        (mut length) 0
+        text (engine/http-body bytes (p/cast i64 size) (mut length))]
+    (if (= (p/cast i64 text) 0)
+        text
+        (let [out (malloc (: 400 u64))]
+          (snprintf out (: 400 u64) c"%.*s" (p/cast i32 (load length)) text)
+          out))))
+
+(deftest replies-are-read-plain-or-chunked
+  (assert (same? (body c"HTTP/1.1 200 OK\r\nX: 1\r\n\r\nhello") c"hello"))
+  (assert (same? (body c"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n") c"hello"))
+  (assert (= (p/cast i64 (body c"HTTP/1.1 500 Oops\r\n\r\nhello")) 0))
+  (assert (= (p/cast i64 (body c"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nhel")) 0)))
+
+(defn nobody-to-wake [] (-> void) (do))
+(export-c [nobody-to-wake :as "lith_test_nobody_to_wake"])
+
+;;; A talk with no threads, as it is while the model loads.
+(deftest speech-nobody-has-listened-to-yet-is-unsettled
+  (let [(mut t) (zeroed talk/Talk)
+        (mut samples) (zeroed (array f32 800))
+        (mut buffer) (zeroed (array i64 4))
+        none (p/cast (ptr i8) 0)]
+    (talk/pthread_mutex_init (p/cast (ptr i8) (mut (.mutex t))) none)
+    (talk/pthread_cond_init (p/cast (ptr i8) (mut (.changed t))) none)
+    (set! (.wake t) (p/cast (ptr i8) (fnptr-of nobody-to-wake)))
+    (set! (index (p/cast (ptr i64) (mut buffer)) 1) (p/cast i64 (p/cast (ptr i8) (mut samples))))
+    (set! (index (p/cast (ptr i64) (mut buffer)) 2) 3200)
+    (talk/on-audio (p/cast (ptr i8) (mut t)) none (p/cast (ptr i8) (mut buffer)) none (: 0 u32) none)
+    (assert (not (talk/unsettled? (mut t))))
+    (for [i 0 800] (set! (index (p/cast (ptr f32) (mut samples)) i) (: 0.05 f32)))
+    (talk/on-audio (p/cast (ptr i8) (mut t)) none (p/cast (ptr i8) (mut buffer)) none (: 0 u32) none)
+    (assert (talk/unsettled? (mut t)))))

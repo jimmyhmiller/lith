@@ -1,0 +1,1 @@
+{"id":"lith.charts","name":"Charts","version":"0.1.0","apiVersion":1,"entry":"index.js","capabilities":["panels"],"pipe":"charts.pipe"}

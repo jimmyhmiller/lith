@@ -1,0 +1,429 @@
+(module lith.theme)
+(import "lith.native" :use *)
+(import "lith.util" :as u)
+(import "lith.storage" :as store)
+(import "lith.runtime" :as runtime)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+(extern strtoul :cc (cc/C) [(ptr i8) (ptr (ptr i8)) i32] (-> u64))
+
+;;; A theme is a JSON document; docs/themes.md is the reference. A theme may name a
+;;; base theme with "extends". It is merged over its base, dictionaries key by key,
+;;; and the merged document is validated as a whole. Validation is strict: an unknown
+;;; key, a malformed color or a value out of range rejects the theme, and error()
+;;; says which.
+
+(defn cell [] (-> (ptr (ptr i8)))
+  (p/alloc-static (ptr i8)))
+
+(defn current [] (-> (ptr i8))
+  (load (cell)))
+
+(defn error-cell [] (-> (ptr (ptr i8))) (p/alloc-static (ptr i8)))
+;;; Why the last load! or valid? failed, or nil when it did not.
+(defn error [] (-> (ptr i8)) (load (error-cell)))
+
+(defn sources-cell [] (-> (ptr (ptr i8))) (p/alloc-static (ptr i8)))
+;;; The files the last load! read: the theme, then each base it extends.
+(defn sources [] (-> (ptr i8)) (load (sources-cell)))
+
+(defn clear-error! [] (-> void)
+  (release (load (error-cell))) (set! (error-cell) (nil)) (do))
+;;; Record MESSAGE (an NSString) unless an earlier failure is already recorded.
+(defn fail! [(message (ptr i8))] (-> bool)
+  (when (= (p/cast i64 (load (error-cell))) 0)
+    (set! (error-cell) (u/retain message)) (do))
+  false)
+(defn fail-at! [(prefix (ptr i8)) (key (ptr i8)) (suffix (ptr i8))] (-> bool)
+  (fail! (u/append (u/append (ns prefix) (u/text key)) (ns suffix))))
+
+(defn keys-of [(d (ptr i8))] (-> (ptr i8))
+  (if (store/kind? d c"NSDictionary") (msg (ptr i8) d (sel c"allKeys") []) (store/array)))
+(defn is? [(key (ptr i8)) (name (ptr i8))] (-> bool) (u/equal? key (ns name)))
+
+;;; #RRGGBB, or #RRGGBBAA when ALPHA is allowed.
+(defn hex-color? [(s (ptr i8)) (alpha bool)] (-> bool)
+  (if (store/kind? s c"NSString")
+      (let [n (p/cast i64 (msg u64 s (sel c"length") []))]
+        (if (or (= n 7) (and alpha (= n 9)))
+            (let [bytes (utf8 s)
+                  (mut ok) (= (load bytes) (: 35 i8))]
+              (for [i 1 n]
+                (let [ch (load (index bytes i))]
+                  (when (not (or (and (>= ch (: 48 i8)) (<= ch (: 57 i8)))
+                                 (and (>= ch (: 65 i8)) (<= ch (: 70 i8)))
+                                 (and (>= ch (: 97 i8)) (<= ch (: 102 i8)))))
+                    (set! ok false))))
+              (load ok))
+            false))
+      false))
+(defn valid-color? [(s (ptr i8))] (-> bool) (hex-color? s true))
+;;; Ghostty takes only opaque colors.
+(defn opaque-color? [(s (ptr i8))] (-> bool) (hex-color? s false))
+
+(defn parse-color [(s (ptr i8))] (-> (ptr i8))
+  (let [wide (= (msg u64 s (sel c"length") []) 9)
+        value (strtoul (index (utf8 s) 1) (p/cast (ptr (ptr i8)) 0) 16)
+        rgb (if wide (>> value 8) value)]
+    (color (/ (p/cast f64 (& (>> rgb 16) 255)) 255.0)
+           (/ (p/cast f64 (& (>> rgb 8) 255)) 255.0)
+           (/ (p/cast f64 (& rgb 255)) 255.0)
+           (if wide (/ (p/cast f64 (& value 255)) 255.0) 1.0))))
+
+;;; Colors every theme defines. Terminal colors must be opaque.
+(defn required-color? [(key (ptr i8))] (-> bool)
+  (or (is? key c"canvas") (is? key c"sidebar") (is? key c"surface") (is? key c"text")
+      (is? key c"muted") (is? key c"accent") (is? key c"border") (terminal-color? key)))
+(defn terminal-color? [(key (ptr i8))] (-> bool)
+  (or (is? key c"terminalBackground") (is? key c"terminalForeground")
+      (is? key c"terminalCursor") (is? key c"terminalSelection")))
+
+;;; A color by name. Optional colors a theme leaves out are derived from others.
+(defn color-of [(name (ptr i8))] (-> (ptr i8))
+  (let [direct (store/get (store/get (current) c"colors") name) key (ns name)]
+    (cond (valid-color? direct) (parse-color direct)
+          (or (is? key c"toolbar") (is? key c"paneHeader")) (color-of c"sidebar")
+          (is? key c"selection") (color-of c"border")
+          (is? key c"canvasShadow") (color 0.0 0.0 0.0 1.0)
+          (is? key c"groupOutline") (color-of c"accent")
+          (is? key c"groupFill")
+            (msg (ptr i8) (color-of c"accent") (sel c"colorWithAlphaComponent:") [f64] 0.08)
+          (is? key c"paneHeaderActive")
+            (msg (ptr i8) (color-of c"paneHeader") (sel c"blendedColorWithFraction:ofColor:") [f64 (ptr i8)]
+                 0.16 (color-of c"text"))
+          :else (do (printf c"theme: no color named %s\n" name)
+                    (panic "theme/color-of: asked for a color no theme defines")))))
+
+;;; Color I, 0 to 15, of the theme's terminal palette: 1 is red and 3 yellow.
+(defn ansi [(i i64)] (-> (ptr i8))
+  (parse-color (store/at (store/get (current) c"terminalPalette") i)))
+
+;;; Whether the theme defines NAME itself (a token extensions may use for headers).
+(defn defines-color? [(name (ptr i8))] (-> bool)
+  (valid-color? (store/get (store/get (current) c"colors") name)))
+
+(defn background! [(v (ptr i8)) (name (ptr i8))] (-> void)
+  (msg i64
+       (layer v)
+       (sel c"setBackgroundColor:")
+       [(ptr i8)]
+       (msg (ptr i8) (color-of name) (sel c"CGColor") []))
+  (do))
+
+(defn foreground! [(v (ptr i8)) (name (ptr i8))] (-> void)
+  (msg i64 v (sel c"setTextColor:") [(ptr i8)] (color-of name))
+  (do))
+
+;;; Metrics: sizes in points, except floatingToolChrome, which is 0 or 1.
+(defstruct Metric [(default f64) (low f64) (high f64) (known bool)])
+(defn metric-spec [(key (ptr i8))] (-> Metric)
+  (cond (is? key c"paneCornerRadius") (Metric :default 10.0 :low 0.0 :high 24.0 :known true)
+        (is? key c"paneBorderWidth") (Metric :default 1.0 :low 0.0 :high 4.0 :known true)
+        (is? key c"paneHeaderHeight") (Metric :default 36.0 :low 24.0 :high 56.0 :known true)
+        (is? key c"floatingToolChrome") (Metric :default 0.0 :low 0.0 :high 1.0 :known true)
+        (is? key c"groupOutlineRadius") (Metric :default 14.0 :low 0.0 :high 40.0 :known true)
+        (is? key c"groupOutlineWidth") (Metric :default 2.0 :low 0.0 :high 8.0 :known true)
+        (is? key c"groupBadgeRadius") (Metric :default 6.0 :low 0.0 :high 12.0 :known true)
+        (is? key c"sidebarWidth") (Metric :default 220.0 :low 160.0 :high 420.0 :known true)
+        (is? key c"sidebarRowHeight") (Metric :default 28.0 :low 20.0 :high 48.0 :known true)
+        (is? key c"sidebarSelectionRadius") (Metric :default 5.0 :low 0.0 :high 14.0 :known true)
+        :else (Metric :default 0.0 :low 0.0 :high 0.0 :known false)))
+
+(defn metric [(key (ptr i8))] (-> f64)
+  (let [spec (metric-spec (ns key)) metrics (store/get (current) c"metrics")]
+    (when (not (.known spec)) (panic "theme/metric: unknown metric"))
+    (if (store/numeric? metrics key) (store/value metrics key) (.default spec))))
+
+;;; A font family installed on this Mac.
+(defn family? [(name (ptr i8))] (-> bool)
+  (and (store/kind? name c"NSString")
+       (!= (p/cast i64 (msg (ptr i8) (msg (ptr i8) (class c"NSFontManager") (sel c"sharedFontManager") [])
+                             (sel c"availableMembersOfFontFamily:") [(ptr i8)] name)) 0)))
+;;; Ghostty bundles JetBrains Mono, so terminals have it even when macOS does not.
+(defn terminal-family? [(name (ptr i8))] (-> bool)
+  (or (family? name) (u/equal? name (ns c"JetBrains Mono"))))
+
+(defn number-in? [(d (ptr i8)) (key (ptr i8)) (low f64) (high f64)] (-> bool)
+  (and (store/kind? (store/get d (utf8 key)) c"NSNumber")
+       (>= (store/value d (utf8 key)) low) (<= (store/value d (utf8 key)) high)))
+
+(defn colors-valid? [(colors (ptr i8))] (-> bool)
+  (let [(mut ok) (store/kind? colors c"NSDictionary")
+        names [c"canvas" c"sidebar" c"surface" c"text" c"muted" c"accent" c"border"
+               c"terminalBackground" c"terminalForeground" c"terminalCursor" c"terminalSelection"]
+        keys (keys-of colors)]
+    (when (not (load ok))
+      (fail! (ns (if (= (p/cast i64 colors) 0) c"\"colors\" is required." c"\"colors\" must be an object."))))
+    (for [i 0 11]
+      (when (= (p/cast i64 (store/get colors (get names i))) 0)
+        (set! ok (fail-at! c"colors." (ns (get names i)) c" is required."))))
+    ;; Any other key is a color too: extensions can name theme colors for headers.
+    (for [i 0 (store/count keys)]
+      (let [key (store/at keys i) value (store/get colors (utf8 key))]
+        (cond (and (terminal-color? key) (not (opaque-color? value)))
+                (set! ok (fail-at! c"colors." key c" must be #RRGGBB (terminal colors are opaque)."))
+              (not (valid-color? value))
+                (set! ok (fail-at! c"colors." key c" must be #RRGGBB or #RRGGBBAA."))
+              :else (do))))
+    (load ok)))
+
+(defn metrics-valid? [(metrics (ptr i8))] (-> bool)
+  (let [(mut ok) true keys (keys-of metrics)]
+    (when (and (!= (p/cast i64 metrics) 0) (not (store/kind? metrics c"NSDictionary")))
+      (set! ok (fail! (ns c"\"metrics\" must be an object."))))
+    (for [i 0 (store/count keys)]
+      (let [key (store/at keys i) spec (metric-spec key)]
+        (cond (not (.known spec)) (set! ok (fail-at! c"Unknown metric \"" key c"\"."))
+              (not (number-in? metrics key (.low spec) (.high spec)))
+                (set! ok (fail! (u/append (u/append (u/append (ns c"metrics.") key)
+                                                    (indexed-string c" must be a number from " (p/cast i64 (.low spec)) c" to "))
+                                          (indexed-string c"" (p/cast i64 (.high spec)) c"."))))
+              :else (do))))
+    (load ok)))
+
+(defn fonts-valid? [(fonts (ptr i8))] (-> bool)
+  (let [(mut ok) true keys (keys-of fonts)]
+    (when (and (!= (p/cast i64 fonts) 0) (not (store/kind? fonts c"NSDictionary")))
+      (set! ok (fail! (ns c"\"fonts\" must be an object."))))
+    (for [i 0 (store/count keys)]
+      (let [key (store/at keys i) font (store/get fonts (utf8 key)) fields (keys-of font)
+            ui (is? key c"ui")]
+        (if (not (or ui (is? key c"terminal")))
+          (set! ok (fail-at! c"Unknown font role \"" key c"\"; use \"ui\" or \"terminal\"."))
+          (do
+            (when (not (store/kind? font c"NSDictionary"))
+              (set! ok (fail-at! c"fonts." key c" must be an object.")))
+            (for [j 0 (store/count fields)]
+              (let [field (store/at fields j) value (store/get font (utf8 field))]
+                (cond (is? field c"family")
+                        (when (not (if ui (family? value) (terminal-family? value)))
+                          (set! ok (fail-at! c"Font family \"" (u/text value) c"\" is not installed.")))
+                      (and ui (is? field c"size"))
+                        (when (not (number-in? font field 11.0 16.0))
+                          (set! ok (fail! (ns c"fonts.ui.size must be a number from 11 to 16."))))
+                      :else (set! ok (fail-at! c"Unknown key fonts." (u/append (u/append key (ns c".")) field) c"")))))))))
+    (load ok)))
+
+(defn terminal-valid? [(terminal (ptr i8))] (-> bool)
+  (let [(mut ok) true keys (keys-of terminal)]
+    (when (and (!= (p/cast i64 terminal) 0) (not (store/kind? terminal c"NSDictionary")))
+      (set! ok (fail! (ns c"\"terminal\" must be an object."))))
+    (for [i 0 (store/count keys)]
+      (let [key (store/at keys i) value (store/get terminal (utf8 key))]
+        (cond (is? key c"cursorStyle")
+                (when (not (or (u/equal? value (ns c"block")) (u/equal? value (ns c"bar"))
+                               (u/equal? value (ns c"underline")) (u/equal? value (ns c"block_hollow"))))
+                  (set! ok (fail! (ns c"terminal.cursorStyle must be block, bar, underline, or block_hollow."))))
+              (or (is? key c"paddingX") (is? key c"paddingY"))
+                (when (not (number-in? terminal key 0.0 64.0))
+                  (set! ok (fail-at! c"terminal." key c" must be a number from 0 to 64.")))
+              :else (set! ok (fail-at! c"Unknown key terminal." key c"")))))
+    (load ok)))
+
+(defn top-level-key? [(key (ptr i8))] (-> bool)
+  (or (is? key c"id") (is? key c"appearance") (is? key c"fontSize") (is? key c"colors")
+      (is? key c"terminalPalette") (is? key c"metrics") (is? key c"fonts") (is? key c"terminal")
+      ;; "$schema", "$comment" and the like are for editors and people.
+      (!= (msg i8 key (sel c"hasPrefix:") [(ptr i8)] (ns c"$")) (: 0 i8))))
+
+;;; Whether D is a complete theme. On failure error() says why.
+(defn valid? [(d (ptr i8))] (-> bool)
+  (clear-error!)
+  (if (not (store/kind? d c"NSDictionary"))
+    (fail! (ns c"A theme must be a JSON object."))
+    (let [(mut ok) true keys (keys-of d) palette (store/get d c"terminalPalette")]
+      (for [i 0 (store/count keys)]
+        (when (not (top-level-key? (store/at keys i)))
+          (set! ok (fail-at! c"Unknown key \"" (store/at keys i) c"\"."))))
+      (when (not (store/kind? (store/get d c"id") c"NSString"))
+        (set! ok (fail! (ns c"\"id\" (the theme's name) is required."))))
+      (when (not (or (u/equal? (store/get d c"appearance") (ns c"dark"))
+                     (u/equal? (store/get d c"appearance") (ns c"light"))))
+        (set! ok (fail! (ns c"\"appearance\" must be \"dark\" or \"light\"."))))
+      (when (not (number-in? d (ns c"fontSize") 11.0 24.0))
+        (set! ok (fail! (ns c"\"fontSize\" must be a number from 11 to 24."))))
+      (when (not (colors-valid? (store/get d c"colors"))) (set! ok false))
+      (if (!= (store/count palette) 16)
+        (set! ok (fail! (ns c"\"terminalPalette\" must list 16 colors.")))
+        (for [i 0 16]
+          (when (not (opaque-color? (store/at palette i)))
+            (set! ok (fail! (indexed-string c"terminalPalette[" i c"] must be #RRGGBB."))))))
+      (when (not (metrics-valid? (store/get d c"metrics"))) (set! ok false))
+      (when (not (fonts-valid? (store/get d c"fonts"))) (set! ok false))
+      (when (not (terminal-valid? (store/get d c"terminal"))) (set! ok false))
+      (load ok))))
+
+;;; OVER merged onto BASE: OVER's keys win, and objects present in both merge in turn.
+(defn merged [(base (ptr i8)) (over (ptr i8))] (-> (ptr i8))
+  (let [d (store/dictionary) base-keys (keys-of base) over-keys (keys-of over)]
+    (for [i 0 (store/count base-keys)]
+      (let [key (store/at base-keys i)]
+        (msg i64 d (sel c"setObject:forKey:") [(ptr i8) (ptr i8)]
+             (msg (ptr i8) base (sel c"objectForKey:") [(ptr i8)] key) key)))
+    (for [i 0 (store/count over-keys)]
+      (let [key (store/at over-keys i)
+            value (msg (ptr i8) over (sel c"objectForKey:") [(ptr i8)] key)
+            prior (msg (ptr i8) d (sel c"objectForKey:") [(ptr i8)] key)]
+        (msg i64 d (sel c"setObject:forKey:") [(ptr i8) (ptr i8)]
+             (if (and (store/kind? value c"NSDictionary") (store/kind? prior c"NSDictionary"))
+                 (merged prior value)
+                 value)
+             key)))
+    d))
+
+;;; The file a theme at FROM means by "extends": NAME, with ".json" added when it has
+;;; no extension, beside FROM (or absolute, or under ~); a bare name not found there
+;;; is looked up among the bundled themes. Nil when there is no such file.
+(defn base-path [(name (ptr i8)) (from (ptr i8))] (-> (ptr i8))
+  (let [expanded (msg (ptr i8) name (sel c"stringByExpandingTildeInPath") [])
+        file (if (= (msg u64 (msg (ptr i8) expanded (sel c"pathExtension") []) (sel c"length") []) 0)
+                 (msg (ptr i8) expanded (sel c"stringByAppendingPathExtension:") [(ptr i8)] (ns c"json"))
+                 expanded)
+        absolute (!= (msg i8 file (sel c"isAbsolutePath") []) (: 0 i8))
+        local (if absolute file
+                  (msg (ptr i8) (msg (ptr i8) from (sel c"stringByDeletingLastPathComponent") [])
+                       (sel c"stringByAppendingPathComponent:") [(ptr i8)] file))]
+    (cond (runtime/exists? local) local
+          (and (not absolute)
+               (= (msg u64 (msg (ptr i8) file (sel c"pathComponents") []) (sel c"count") []) 1))
+            (runtime/resource (utf8 (u/append (ns c"themes/") file)))
+          :else (nil))))
+
+;;; The theme at PATH with its "extends" chain merged in, or nil (see error()).
+(defn read-chain [(path (ptr i8)) (depth i64)] (-> (ptr i8))
+  (store/add! (load (sources-cell)) path)
+  (let [d (u/parse (runtime/read-text path)) base (store/get d c"extends")]
+    (cond (not (store/kind? d c"NSDictionary"))
+            (do (fail-at! c"" (msg (ptr i8) path (sel c"lastPathComponent") []) c" is not a JSON object.") (nil))
+          (= (p/cast i64 base) 0) d
+          (not (store/kind? base c"NSString"))
+            (do (fail! (ns c"\"extends\" must name a theme file.")) (nil))
+          (>= depth 8)
+            (do (fail! (ns c"\"extends\" goes more than 8 themes deep; it may loop.")) (nil))
+          :else
+            (let [file (base-path base path)]
+              (if (= (p/cast i64 file) 0)
+                (do (fail-at! c"Cannot find the theme \"" base c"\" this one extends.") (nil))
+                (let [parent (read-chain file (+ depth 1))]
+                  (if (= (p/cast i64 parent) 0) (nil)
+                    (let [result (merged parent d)]
+                      (msg i64 result (sel c"removeObjectForKey:") [(ptr i8)] (ns c"extends"))
+                      result))))))))
+
+(defn path-cell [] (-> (ptr (ptr i8))) (p/alloc-static (ptr i8)))
+;;; The file the current theme was loaded from.
+(defn current-path [] (-> (ptr i8)) (load (path-cell)))
+
+(defn load! [(path (ptr i8))] (-> bool)
+  (clear-error!)
+  (release (load (sources-cell))) (set! (sources-cell) (u/retain (store/array)))
+  (let [d (read-chain path 0)]
+    (if (and (!= (p/cast i64 d) 0) (valid? d))
+        (do (release (load (cell))) (set! (cell) (u/retain d))
+            (release (load (path-cell))) (set! (path-cell) (u/retain path))
+            true)
+        false)))
+
+(defn same-file? [(a (ptr i8)) (b (ptr i8))] (-> bool)
+  (and (store/kind? a c"NSString") (store/kind? b c"NSString")
+       (u/equal? (msg (ptr i8) a (sel c"stringByStandardizingPath") [])
+                 (msg (ptr i8) b (sel c"stringByStandardizingPath") []))))
+
+;;; Every valid theme in DIR, by file name: its file and path, whether it is the
+;;; current theme, and its merged id, appearance, colors, palette, fonts and metrics.
+;;; Leaves the current theme, error() and sources() as they were.
+(defn catalog [(dir (ptr i8))] (-> (ptr i8))
+  (let [result (store/array)
+        saved-error (u/retain (load (error-cell)))
+        saved-sources (load (sources-cell))
+        listing (msg (ptr i8) (runtime/files) (sel c"contentsOfDirectoryAtPath:error:") [(ptr i8) (ptr i8)] dir (nil))
+        files (msg (ptr i8) listing (sel c"sortedArrayUsingSelector:") [(ptr i8)] (sel c"localizedStandardCompare:"))]
+    (set! (sources-cell) (u/retain (store/array)))
+    (for [i 0 (store/count files)]
+      (let [file (store/at files i)]
+        (when (u/equal? (msg (ptr i8) file (sel c"pathExtension") []) (ns c"json"))
+          (let [path (msg (ptr i8) dir (sel c"stringByAppendingPathComponent:") [(ptr i8)] file)
+                d (read-chain path 0)]
+            (when (and (!= (p/cast i64 d) 0) (valid? d))
+              (let [entry (store/dictionary)]
+                (store/put! entry c"file" file)
+                (store/put! entry c"path" path)
+                (store/put! entry c"current" (store/flag (same-file? path (current-path))))
+                (let [keys [c"id" c"appearance" c"colors" c"terminalPalette" c"fonts" c"metrics" c"fontSize"]]
+                  (for [k 0 7]
+                    (let [value (store/get d (get keys k))]
+                      (when (!= (p/cast i64 value) 0) (store/put! entry (get keys k) value) (do)))))
+                (store/add! result entry) (do)))))))
+    (release (load (sources-cell))) (set! (sources-cell) saved-sources)
+    (clear-error!) (set! (error-cell) saved-error)
+    result))
+
+(defn ui-font-field [(field (ptr i8))] (-> (ptr i8))
+  (store/get (store/get (store/get (current) c"fonts") c"ui") field))
+
+;;; Hand labels the theme's text colors and UI font; returns the UI scale it replaced.
+(defn push-text-style! [] (-> f64)
+  (let [size (ui-font-field c"size")]
+    (text-style! (color-of c"text") (color-of c"muted")
+                 (if (store/kind? (ui-font-field c"family") c"NSString") (ui-font-field c"family") (nil))
+                 (if (store/kind? size c"NSNumber") (/ (msg f64 size (sel c"doubleValue") []) 13.0) 1.0))))
+
+(defn terminal-config [] (-> (ptr i8))
+  (let [s (new c"NSMutableString")
+        colors (store/get (current) c"colors")
+        terminal (store/get (current) c"terminal")
+        family (store/get (store/get (store/get (current) c"fonts") c"terminal") c"family")
+        keys
+          [c"terminalBackground"
+           c"terminalForeground"
+           c"terminalCursor"
+           c"terminalSelection"]
+        ghost
+          [c"background = "
+           c"foreground = "
+           c"cursor-color = "
+           c"selection-background = "]]
+    (for [i 0 4]
+      (msg i64 s (sel c"appendString:") [(ptr i8)] (ns (get ghost i)))
+      (msg i64
+           s
+           (sel c"appendString:")
+           [(ptr i8)]
+           (store/get colors (get keys i)))
+      (msg i64 s (sel c"appendString:") [(ptr i8)] (ns c"\n")))
+    (msg i64 s (sel c"appendString:") [(ptr i8)] (ns c"font-size = "))
+    (msg i64
+         s
+         (sel c"appendString:")
+         [(ptr i8)]
+         (msg (ptr i8)
+              (store/get (current) c"fontSize")
+              (sel c"stringValue")
+              []))
+    (msg i64 s (sel c"appendString:") [(ptr i8)] (ns c"\n"))
+    (when (store/kind? family c"NSString")
+      ;; An empty family first clears families set by earlier configuration.
+      (msg i64 s (sel c"appendString:") [(ptr i8)] (ns c"font-family = \"\"\nfont-family = "))
+      (msg i64 s (sel c"appendString:") [(ptr i8)] family)
+      (msg i64 s (sel c"appendString:") [(ptr i8)] (ns c"\n")) (do))
+    (when (store/kind? (store/get terminal c"cursorStyle") c"NSString")
+      (msg i64 s (sel c"appendString:") [(ptr i8)] (ns c"cursor-style = "))
+      (msg i64 s (sel c"appendString:") [(ptr i8)] (store/get terminal c"cursorStyle"))
+      (msg i64 s (sel c"appendString:") [(ptr i8)] (ns c"\n")) (do))
+    (when (store/numeric? terminal c"paddingX")
+      (msg i64 s (sel c"appendString:") [(ptr i8)]
+           (indexed-string c"window-padding-x = " (p/cast i64 (store/value terminal c"paddingX")) c"\n")) (do))
+    (when (store/numeric? terminal c"paddingY")
+      (msg i64 s (sel c"appendString:") [(ptr i8)]
+           (indexed-string c"window-padding-y = " (p/cast i64 (store/value terminal c"paddingY")) c"\n")) (do))
+    (let [palette (store/get (current) c"terminalPalette")]
+      (for [i 0 16]
+        (msg i64
+             s
+             (sel c"appendString:")
+             [(ptr i8)]
+             (indexed-string c"palette = " i c"="))
+        (msg i64 s (sel c"appendString:") [(ptr i8)] (store/at palette i))
+        (msg i64 s (sel c"appendString:") [(ptr i8)] (ns c"\n"))))
+    (msg (ptr i8) s (sel c"autorelease") [])))

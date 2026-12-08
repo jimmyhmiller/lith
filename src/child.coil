@@ -1,0 +1,188 @@
+(module lith.child)
+(import "coil.alloc" :as alloc)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "lith.native" :use *)
+
+;;; A program run by the person's own shell, set up as their terminals are, since that is
+;;; where their tools are on the PATH. It has no terminal, and Lith reads what it prints.
+
+(defstruct Passwd
+  [(name (ptr i8)) (password (ptr i8)) (uid u32) (gid u32) (change i64) (class (ptr i8))
+   (gecos (ptr i8)) (directory (ptr i8)) (shell (ptr i8))])
+(defstruct Poll [(fd i32) (events i16) (revents i16)])
+
+(extern getpwuid :cc (cc/C) [u32] (-> (ptr Passwd)))
+(extern getuid :cc (cc/C) [] (-> u32))
+(extern pipe :cc (cc/C) [(ptr i32)] (-> i32))
+(extern close :cc (cc/C) [i32] (-> i32))
+(extern read :cc (cc/C) [i32 (ptr i8) u64] (-> i64))
+(extern write :cc (cc/C) [i32 (ptr i8) u64] (-> i64))
+(extern fcntl :cc (cc/C) [i32 i32 ...] (-> i32))
+(extern poll :cc (cc/C) [(ptr Poll) u32 i32] (-> i32))
+(extern killpg :cc (cc/C) [i32 i32] (-> i32))
+(extern waitpid :cc (cc/C) [i32 (ptr i32) i32] (-> i32))
+(extern posix_spawn :cc (cc/C)
+        [(ptr i32) (ptr i8) (ptr (ptr i8)) (ptr (ptr i8)) (ptr (ptr i8)) (ptr (ptr i8))] (-> i32))
+(extern posix_spawnattr_init :cc (cc/C) [(ptr (ptr i8))] (-> i32))
+(extern posix_spawnattr_destroy :cc (cc/C) [(ptr (ptr i8))] (-> i32))
+(extern posix_spawnattr_setflags :cc (cc/C) [(ptr (ptr i8)) i16] (-> i32))
+(extern posix_spawn_file_actions_init :cc (cc/C) [(ptr (ptr i8))] (-> i32))
+(extern posix_spawn_file_actions_destroy :cc (cc/C) [(ptr (ptr i8))] (-> i32))
+(extern posix_spawn_file_actions_addopen :cc (cc/C) [(ptr (ptr i8)) i32 (ptr i8) i32 u16] (-> i32))
+(extern posix_spawn_file_actions_adddup2 :cc (cc/C) [(ptr (ptr i8)) i32 i32] (-> i32))
+(extern posix_spawn_file_actions_addchdir_np :cc (cc/C) [(ptr (ptr i8)) (ptr i8)] (-> i32))
+(extern _NSGetEnviron :cc (cc/C) [] (-> (ptr (ptr (ptr i8)))))
+
+;;; POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT. An interactive shell in Lith's own
+;;; session would take over the terminal Lith was started from.
+(const SPAWN-FLAGS 17408)
+;;; F_DUPFD_CLOEXEC, F_SETNOSIGPIPE, F_GETFL, F_SETFL and O_NONBLOCK.
+(const DUPLICATE 67)
+(const NO-SIGPIPE 73)
+(const GET-FLAGS 3)
+(const SET-FLAGS 4)
+(const NONBLOCK 4)
+(const TERMINATE 15)
+(const KILL 9)
+;;; What the script's program reads is here, and not on standard input, where the person's
+;;; shell settings could swallow it.
+(const INPUT 3)
+
+(defstruct Child
+  [(pid i32)
+   ;; Lith's ends of its pipes, or -1.
+   (input i32) (output i32) (errors i32)
+   (unsent (ptr i8))
+   (running bool)
+   ;; What it exited with, or 128 and the signal that ended it.
+   (status i64)])
+
+(defn login-shell [] (-> (ptr i8))
+  (let [person (getpwuid (getuid))]
+    (if (or (= (p/cast i64 person) 0) (= (p/cast i64 (.shell person)) 0) (= (strlen (.shell person)) (: 0 u64)))
+        (ns c"/bin/zsh")
+        (ns (.shell person)))))
+
+(defn shut! [(fd i32)] (-> void) (when (>= fd (: 0 i32)) (close fd) (do)))
+
+;;; A pipe's two ends, kept from other programs Lith starts and clear of the descriptors the
+;;; child is given. False if there are none left.
+(defn make-pipe! [(ends (ptr i32))] (-> bool)
+  (let [(mut made) (zeroed (array i32 2)) fds (p/cast (ptr i32) (mut made))]
+    (if (!= (pipe fds) (: 0 i32))
+        (do (set! (index ends 0) (: -1 i32)) (set! (index ends 1) (: -1 i32)) false)
+        (do
+          (for [i 0 2]
+            (set! (index ends i) (fcntl (load (index fds i)) DUPLICATE 10))
+            (close (load (index fds i))))
+          (and (>= (load (index ends 0)) (: 0 i32)) (>= (load (index ends 1)) (: 0 i32)))))))
+
+;;; Run SCRIPT in DIRECTORY, or in Lith's own if that is nil. With LISTENS it can be written
+;;; to, on descriptor 3. Null if it could not be started.
+(defn start! [(script (ptr i8)) (directory (ptr i8)) (listens bool)] (-> (ptr Child))
+  (let [shell (login-shell)
+        (mut in-ends) (zeroed (array i32 2)) in-fds (p/cast (ptr i32) (mut in-ends))
+        (mut out-ends) (zeroed (array i32 2)) out-fds (p/cast (ptr i32) (mut out-ends))
+        (mut err-ends) (zeroed (array i32 2)) err-fds (p/cast (ptr i32) (mut err-ends))
+        (mut attributes) (zeroed (ptr i8))
+        (mut actions) (zeroed (ptr i8))
+        (mut args) (zeroed (array (ptr i8) 6))
+        argv (p/cast (ptr (ptr i8)) (mut args))
+        (mut pid) (zeroed i32)
+        in-made (make-pipe! in-fds)
+        out-made (make-pipe! out-fds)
+        err-made (make-pipe! err-fds)]
+    (set! (index argv 0) (utf8 shell))
+    (set! (index argv 1) c"-l")
+    (set! (index argv 2) c"-i")
+    (set! (index argv 3) c"-c")
+    (set! (index argv 4) (utf8 script))
+    (posix_spawnattr_init (mut attributes))
+    (posix_spawnattr_setflags (mut attributes) (p/cast i16 SPAWN-FLAGS))
+    (posix_spawn_file_actions_init (mut actions))
+    (posix_spawn_file_actions_addopen (mut actions) (: 0 i32) c"/dev/null" (: 0 i32) (: 0 u16))
+    (posix_spawn_file_actions_adddup2 (mut actions) (load (index out-fds 1)) (: 1 i32))
+    (posix_spawn_file_actions_adddup2 (mut actions) (load (index err-fds 1)) (: 2 i32))
+    (when listens (posix_spawn_file_actions_adddup2 (mut actions) (load (index in-fds 0)) (: 3 i32)) (do))
+    (when (!= (p/cast i64 directory) 0) (posix_spawn_file_actions_addchdir_np (mut actions) (utf8 directory)) (do))
+    (let [started (and in-made out-made err-made
+                       (= (posix_spawn (mut pid) (utf8 shell) (mut actions) (mut attributes) argv (load (_NSGetEnviron)))
+                          (: 0 i32)))]
+      (posix_spawn_file_actions_destroy (mut actions))
+      (posix_spawnattr_destroy (mut attributes))
+      (shut! (load (index in-fds 0)))
+      (shut! (load (index out-fds 1)))
+      (shut! (load (index err-fds 1)))
+      (if (not started)
+          (do
+            (shut! (load (index in-fds 1)))
+            (shut! (load (index out-fds 0)))
+            (shut! (load (index err-fds 0)))
+            (p/cast (ptr Child) 0))
+          (let [input (load (index in-fds 1))
+                c (alloc/box! (alloc/malloc-allocator) Child
+                    (Child :pid (load pid) :input input :output (load (index out-fds 0)) :errors (load (index err-fds 0))
+                           :unsent (new c"NSMutableData") :running true :status 0))]
+            (fcntl input NO-SIGPIPE 1)
+            (let [all [(.input c) (.output c) (.errors c)]]
+              (for [i 0 3] (fcntl (get all i) SET-FLAGS (| (fcntl (get all i) GET-FLAGS) (p/cast i32 NONBLOCK))) (do)))
+            (when (not listens) (shut! input) (set! (.input c) (: -1 i32)))
+            c)))))
+
+;;; Add to INTO what has been printed on FD. False if there was nothing.
+(defn drain! [(fd i32) (into (ptr i8))] (-> bool)
+  (let [(mut bytes) (zeroed (array i8 16384)) (mut any) false (mut reading) true (mut rounds) 0]
+    ;; Not without end, if it prints faster than Lith can take it in.
+    (while (and (load reading) (< (load rounds) 64))
+      (let [n (read fd (p/cast (ptr i8) (mut bytes)) (: 16384 u64))]
+        (if (> n 0)
+            (do
+              (msg i64 into (sel c"appendBytes:length:") [(ptr i8) u64] (p/cast (ptr i8) (mut bytes)) (p/cast u64 n))
+              (set! any true))
+            (set! reading false))
+        (set! rounds (+ (load rounds) 1))))
+    (load any)))
+
+;;; Send what it hasn't taken yet.
+(defn flush! [(c (ptr Child))] (-> void)
+  (let [size (msg u64 (.unsent c) (sel c"length") [])]
+    (when (and (>= (.input c) (: 0 i32)) (> size (: 0 u64)))
+      (let [sent (write (.input c) (msg (ptr i8) (.unsent c) (sel c"bytes") []) size)]
+        (when (> sent 0)
+          (msg i64 (.unsent c) (sel c"replaceBytesInRange:withBytes:length:") [Range (ptr i8) u64]
+               (Range :location (: 0 u64) :length (p/cast u64 sent)) (nil) (: 0 u64))
+          (do))))))
+
+(defn send! [(c (ptr Child)) (text (ptr i8))] (-> void)
+  (msg i64 (.unsent c) (sel c"appendData:") [(ptr i8)] (msg (ptr i8) text (sel c"dataUsingEncoding:") [u64] (: 4 u64)))
+  (flush! c))
+
+;;; Whether it is still running, as of now.
+(defn running? [(c (ptr Child))] (-> bool)
+  (when (.running c)
+    (let [(mut status) (zeroed i32)]
+      (when (= (waitpid (.pid c) (mut status) (: 1 i32)) (.pid c))
+        (let [raw (p/cast i64 (load status)) signal (& raw 127)]
+          (set! (.running c) false)
+          (set! (.status c) (if (= signal 0) (& (>> raw 8) 255) (+ 128 signal)))))))
+  (.running c))
+
+;;; Ask it, and whatever it started, to end. With NOW, make it.
+(defn stop! [(c (ptr Child)) (now bool)] (-> void)
+  (when (.running c) (killpg (.pid c) (p/cast i32 (if now KILL TERMINATE))) (do)))
+
+;;; Wait up to MILLISECONDS for it to print something. False if it doesn't.
+(defn wait! [(c (ptr Child)) (milliseconds i32)] (-> bool)
+  (let [(mut wait) (Poll :fd (.output c) :events (: 1 i16) :revents (: 0 i16))]
+    (and (> milliseconds (: 0 i32)) (> (poll (mut wait) (: 1 u32) milliseconds) (: 0 i32)))))
+
+;;; End it if it is still running, and forget it.
+(defn free! [(c (ptr Child))] (-> void)
+  (when (.running c)
+    (stop! c true)
+    (waitpid (.pid c) (p/cast (ptr i32) 0) (: 0 i32))
+    (do))
+  (shut! (.input c)) (shut! (.output c)) (shut! (.errors c))
+  (release (.unsent c))
+  (alloc/destroy [Child] (alloc/malloc-allocator) c))

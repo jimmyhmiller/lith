@@ -1,0 +1,9 @@
+{% extends 'base.html' %}
+{% block content %}
+  <h1>Specimens</h1>
+  <ul>
+    {% for name, family, count in rocks %}
+      {% include 'specimen.html' %}
+    {% endfor %}
+  </ul>
+{% endblock %}

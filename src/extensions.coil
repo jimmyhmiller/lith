@@ -1,0 +1,642 @@
+(module lith.extensions)
+(import "lith.native" :use *)
+(import "lith.util" :as u)
+(import "lith.storage" :as store)
+(import "lith.runtime" :as runtime)
+(import "lith.theme" :as theme)
+(import "lith.console" :as console)
+(import "lith.paths" :as paths)
+(import "coil.primitive" :as p)
+(import "coil.alloc" :as alloc)
+(import "coil.arraylist" :as al)
+(import "coil.cc" :as cc)
+(import "coil.math" :use [min])
+
+(extern read :cc (cc/C) [i32 (ptr i8) u64] (-> i64))
+
+(extern write :cc (cc/C) [i32 (ptr i8) u64] (-> i64))
+
+(extern fcntl :cc (cc/C) [i32 i32 ...] (-> i32))
+
+(extern memchr :cc (cc/C) [(ptr i8) i32 u64] (-> (ptr i8)))
+
+(extern signal :cc (cc/C) [i32 (ptr i8)] (-> (ptr i8)))
+
+(extern kill :cc (cc/C) [i32 i32] (-> i32))
+
+(defstruct Worker
+  [(task (ptr i8))
+   (input (ptr i8))
+   (output (ptr i8))
+   (received (ptr i8))
+   (queue (ptr i8))
+   (pending (ptr i8))
+   (caller (ptr i8))
+   (tx-at u64)
+   (manifest (ptr i8))
+   (commands (ptr i8))
+   (saved (ptr i8))
+   (directory (ptr i8))
+   (error (ptr i8))
+   (observed (ptr i8))
+   (theme-pending bool)
+   (busy bool)
+   (deadline f64)])
+
+(defn workers [] (-> (ptr (al/ArrayList (ptr Worker))))
+  (p/alloc-static (al/ArrayList (ptr Worker))))
+
+(defn events [] (-> (ptr (ptr i8)))
+  (p/alloc-static (ptr i8)))
+
+(defn preserved [] (-> (ptr (ptr i8)))
+  (p/alloc-static (ptr i8)))
+
+(defn changed [] (-> (ptr bool))
+  (p/alloc-static bool))
+
+(defn count [] (-> i64)
+  (len (load (workers))))
+
+(defn at [(i i64)] (-> (ptr Worker))
+  (get (load (workers)) i))
+
+(defn permitted? [(w (ptr Worker)) (capability (ptr i8))] (-> bool)
+  (!= (msg i8
+           (store/get (.manifest w) c"capabilities")
+           (sel c"containsObject:")
+           [(ptr i8)]
+           (ns capability))
+      (: 0 i8)))
+
+(defn dispatch! [(w (ptr Worker)) (request (ptr i8))] (-> bool)
+  (if (or (.busy w) (= (msg i8 (.task w) (sel c"isRunning") []) (: 0 i8)))
+      false
+      (let [encoded (u/json request)
+            line (u/append encoded (ns c"\n"))]
+        (if (> (msg u64 line (sel c"lengthOfBytesUsingEncoding:") [u64] 4)
+               2097152)
+            (do (release encoded) false)
+            (do
+              (release (.caller w))
+              (set! (.caller w) (u/retain request))
+              (release (.pending w))
+              (set! (.pending w)
+                    (u/retain (msg (ptr i8)
+                                   line
+                                   (sel c"dataUsingEncoding:")
+                                   [u64]
+                                   4)))
+              (set! (.tx-at w) 0)
+              (set! (.busy w) true)
+              (set! (.deadline w) (+ (CACurrentMediaTime) 3.0))
+              (release encoded)
+              true)))))
+
+(defn queue! [(w (ptr Worker)) (request (ptr i8))] (-> bool)
+  (if (= (msg i8 (.task w) (sel c"isRunning") []) (: 0 i8))
+      false
+      ;; Commands arriving between a reply and the next poll must stay behind
+      ;; commands already waiting, even though the worker is currently idle.
+      (if (or (.busy w) (> (store/count (.queue w)) 0))
+          (if (>= (store/count (.queue w)) 16)
+              false
+              (do (store/add! (.queue w) request) true))
+          (dispatch! w request))))
+
+(defn working? [] (-> bool)
+  (let [(mut result) false]
+    (for [i 0 (count)]
+      (when (or (.busy (at i)) (> (store/count (.queue (at i))) 0))
+        (set! result true)))
+    (load result)))
+
+(defn context-cell [] (-> (ptr (ptr i8))) (p/alloc-static (ptr i8)))
+(defn pane-context-cell [] (-> (ptr (ptr i8))) (p/alloc-static (ptr i8)))
+(defn context-panes [] (-> (ptr i8))
+  (let [panes (load (pane-context-cell))]
+    (if (= (p/cast i64 panes) 0) (store/array) panes)))
+(defn pane-context! [(panes (ptr i8))] (-> void)
+  (release (load (pane-context-cell))) (set! (pane-context-cell) (u/retain panes)))
+;;; The extension API calls the active project its "workspace". Commands capture the
+;;; project's stable id so their effects land in that project even after projects
+;;; are reordered or removed.
+(defn workspace-cell [] (-> (ptr i64)) (p/alloc-static i64))
+(defn project-cell [] (-> (ptr (ptr i8))) (p/alloc-static (ptr i8)))
+(defn context! [(directory (ptr i8)) (workspace i64) (project (ptr i8))] (-> void)
+  (set! (workspace-cell) workspace)
+  (release (load (project-cell))) (set! (project-cell) (u/retain project))
+  (release (load (context-cell))) (set! (context-cell) (u/retain directory)))
+(defn command! [(worker i64) (id (ptr i8)) (argument (ptr i8))] (-> bool)
+  (command-from! worker id argument (nil) (nil) (load (context-cell)) (load (workspace-cell)) (load (project-cell))))
+(defn command-from! [(worker i64) (id (ptr i8)) (argument (ptr i8))
+                    (pane (ptr i8)) (reply-id (ptr i8)) (directory (ptr i8)) (workspace-index i64) (project (ptr i8))] (-> bool)
+  (if (or (< worker 0) (>= worker (count)))
+      false
+      (let [request (store/dictionary)]
+        (store/put! request c"op" (ns c"invoke"))
+        (store/put! request c"command" id)
+        (let [workspace (store/dictionary)]
+          (store/put! workspace c"directory" (u/text directory))
+          (store/put! workspace c"index" (store/number (p/cast f64 workspace-index)))
+          (store/put! workspace c"id" (u/text project))
+          (store/put! workspace c"panes" (if (= workspace-index (load (workspace-cell))) (context-panes) (store/array)))
+          (store/put! request c"workspace" workspace))
+        (when (and (store/kind? pane c"NSString") (store/kind? reply-id c"NSString"))
+          (store/put! request c"pane" pane) (store/put! request c"replyId" reply-id) (do))
+        (when (!= (p/cast i64 argument) 0)
+          (store/put! request c"argument" argument)
+          0)
+        (queue! (at worker) request))))
+
+;;; Replies to this pane belong to a control-socket client. Panes have UUIDs for ids.
+(defn control-pane [] (-> (ptr i8)) (ns c"control"))
+
+;;; Send piped INPUT to WORKER, whose manifest names the command that takes it. The reply
+;;; is an rpc event for control-pane carrying TOKEN.
+(defn pipe! [(worker i64) (input (ptr i8)) (token (ptr i8))
+             (directory (ptr i8)) (workspace-index i64) (project (ptr i8))] (-> bool)
+  (command-from! worker (store/get (.manifest (at worker)) c"pipe") input
+                 (control-pane) token directory workspace-index project))
+
+(defn running? [(worker i64)] (-> bool)
+  (!= (msg i8 (.task (at worker)) (sel c"isRunning") []) (: 0 i8)))
+
+;;; End W for REASON, which the console shows: it failed.
+(defn stop! [(w (ptr Worker)) (reason (ptr i8))] (-> void)
+  (console/extension! (id-of w) c"error" reason)
+  (halt! w reason))
+
+;;; End W, answering what it was asked with REASON.
+(defn halt! [(w (ptr Worker)) (reason (ptr i8))] (-> void)
+  (when (!= (msg i8 (.task w) (sel c"isRunning") []) (: 0 i8))
+    ;; The worker has no native host objects. A non-cooperating JS command can be
+    ;; terminated without taking down the UI or leaving a terminal process behind.
+    (kill (msg i32 (.task w) (sel c"processIdentifier") []) 9)
+    0)
+  (let [reply (store/dictionary) caller (u/retain (.caller w))]
+    (store/put! reply c"ok" (store/flag false)) (store/put! reply c"error" reason)
+    (when (.busy w) (reply-event! w reply))
+    (for [i 0 (store/count (.queue w))]
+      (set! (.caller w) (store/at (.queue w) i)) (reply-event! w reply))
+    (set! (.caller w) caller) (release caller))
+  (release (.error w))
+  (set! (.error w) (u/retain reason))
+  (msg i64 (.queue w) (sel c"removeAllObjects") [])
+  (set! (.busy w) false)
+  (set! (changed) true)
+  (do))
+
+(defn id-of [(w (ptr Worker))] (-> (ptr i8)) (u/text (store/get (.manifest w) c"id")))
+
+;;; What the caller of W asked for, to say what failed: a command's id, or the operation.
+(defn doing [(w (ptr Worker))] (-> (ptr i8))
+  (let [command (store/get (.caller w) c"command")]
+    (u/text (if (store/kind? command c"NSString") command (store/get (.caller w) c"op")))))
+
+;;; What W printed while it ran, and how it failed if it did, for the console.
+(defn report! [(w (ptr Worker)) (reply (ptr i8))] (-> void)
+  (let [logs (store/get reply c"logs")]
+    (when (store/kind? logs c"NSArray")
+      (for [i 0 (min (store/count logs) 256)]
+        (let [line (store/at logs i) level (store/get line c"level")]
+          (when (store/kind? line c"NSDictionary")
+            (console/extension! (id-of w)
+                                (if (store/kind? level c"NSString") (utf8 level) c"log")
+                                (u/text (store/get line c"text"))))))))
+  (when (not (store/flag? reply c"ok"))
+    (let [stack (store/get reply c"stack")]
+      (console/extension! (id-of w) c"error"
+                          (u/append (u/append (u/append (doing w) (ns c" failed: ")) (u/text (store/get reply c"error")))
+                                    (if (store/kind? stack c"NSString") (u/append (ns c"\n") stack) (ns c"")))))))
+
+(defn consume! [(w (ptr Worker)) (index i64) (reply (ptr i8))] (-> void)
+  (set! (.busy w) false)
+  (reply-event! w reply)
+  (report! w reply)
+  (if (not (store/flag? reply c"ok"))
+      (do
+        (release (.error w))
+        (set! (.error w) (u/retain (u/text (store/get reply c"error")))))
+      (do
+        (release (.error w))
+        (set! (.error w) (nil))
+        (release (.commands w))
+        (set! (.commands w) (u/retain (store/get reply c"commands")))
+        (release (.saved w))
+        (set! (.saved w) (u/retain (store/get reply c"state")))
+        (let [effects (store/get reply c"effects")]
+          (for [i 0 (min (store/count effects) 64)]
+            (let [effect (store/at effects i)
+                  op (store/get effect c"op")
+                  allowed
+                    (or (and (or (u/equal? op (ns c"panel-hide")) (u/equal? op (ns c"panel-update")) (u/equal? op (ns c"panel"))
+                                 (u/equal? op (ns c"html")))
+                             (permitted? w c"panels"))
+                        (and (u/equal? op (ns c"web"))
+                             (permitted? w c"web.open"))
+                        (and (u/equal? op (ns c"notify"))
+                             (permitted? w c"notifications"))
+                        (and (or (u/equal? op (ns c"terminal")) (u/equal? op (ns c"reveal")))
+                             (permitted? w c"panes.manage"))
+                        (and (u/equal? op (ns c"theme-select"))
+                             (permitted? w c"theme.select")))]
+              (when allowed
+                (store/put! effect c"workspace" (store/get (.caller w) c"workspace"))
+                (store/put! effect c"extension" (store/get (.manifest w) c"id"))
+                (store/put! effect c"worker" (store/number (p/cast f64 index)))
+                (store/add! (load (events)) effect)
+                0))))))
+  (set! (changed) true)
+  (do))
+
+(defn themes-cell [] (-> (ptr (ptr i8))) (p/alloc-static (ptr i8)))
+;;; The installed themes extensions may offer, from theme/catalog.
+(defn themes [] (-> (ptr i8)) (load (themes-cell)))
+(defn refresh-themes! [] (-> void)
+  (let [fresh (u/retain (theme/catalog (runtime/join (paths/root) c"themes")))]
+    (release (load (themes-cell))) (set! (themes-cell) fresh) (do)))
+
+;;; The theme or the installed themes changed: tell every worker.
+(defn theme! [] (-> void)
+  (refresh-themes!)
+  (for [i 0 (count)] (set! (.theme-pending (at i)) true))
+  (do))
+
+(defn poll! [] (-> void)
+  (for [index 0 (count)]
+    (let [w (at index)]
+      (when (and (not (.busy w)) (> (store/count (.queue w)) 0))
+        (let [request (u/retain (store/at (.queue w) 0))]
+          (msg i64 (.queue w) (sel c"removeObjectAtIndex:") [u64] 0)
+          (dispatch! w request)
+          (release request)))
+      (when (and (not (.busy w)) (= (store/count (.queue w)) 0)
+                 (!= (msg i8 (.task w) (sel c"isRunning") []) (: 0 i8)))
+        (let [snapshot (store/dictionary)]
+          (store/put! snapshot c"directory" (u/text (load (context-cell))))
+          (store/put! snapshot c"index" (store/number (p/cast f64 (load (workspace-cell)))))
+          (store/put! snapshot c"id" (u/text (load (project-cell))))
+          (store/put! snapshot c"panes" (context-panes))
+          (when (not (u/equal? snapshot (.observed w)))
+            (let [request (store/dictionary)]
+              (store/put! request c"op" (ns c"workspace"))
+              (store/put! request c"workspace" snapshot)
+              (when (queue! w request)
+                (release (.observed w)) (set! (.observed w) (u/retain snapshot)))))))
+      (when (and (.theme-pending w) (not (.busy w)))
+        (let [request (store/dictionary)]
+          (store/put! request c"op" (ns c"theme"))
+          (let [workspace (store/dictionary)]
+            (store/put! workspace c"directory" (u/text (load (context-cell))))
+            (store/put! workspace c"index" (store/number (p/cast f64 (load (workspace-cell)))))
+            (store/put! workspace c"id" (u/text (load (project-cell))))
+            (store/put! workspace c"panes" (context-panes))
+            (store/put! request c"workspace" workspace))
+          (store/put! request c"theme" (theme/current))
+          (store/put! request c"themes" (themes))
+          (when (queue! w request) (set! (.theme-pending w) false))))
+      (when (.busy w)
+        ;; Both pipes are nonblocking: send and take all that fits now.
+        (let [size (msg u64 (.pending w) (sel c"length") [])
+              (mut writable) true]
+          (while (and (load writable) (< (.tx-at w) size))
+            (let [n
+                    (write (msg i32 (.input w) (sel c"fileDescriptor") [])
+                           (p/index (msg (ptr i8)
+                                         (.pending w)
+                                         (sel c"bytes")
+                                         [])
+                                    (p/cast i64 (.tx-at w)))
+                           (- size (.tx-at w)))]
+              (if (> n 0)
+                  (set! (.tx-at w) (+ (.tx-at w) (p/cast u64 n)))
+                  (set! writable false)))))
+        (let [buffer (p/alloc-static (array i8 65536))
+              (mut n) 1]
+          (while (and (> (load n) 0) (<= (msg u64 (.received w) (sel c"length") []) 4194304))
+            (set! n (read (msg i32 (.output w) (sel c"fileDescriptor") [])
+                          (p/cast (ptr i8) buffer)
+                          65536))
+            (when (> (load n) 0)
+              (msg i64
+                   (.received w)
+                   (sel c"appendBytes:length:")
+                   [(ptr i8) u64]
+                   (p/cast (ptr i8) buffer)
+                   (p/cast u64 (load n)))
+              (do)))
+          (when (= (load n) 0)
+            (stop! w
+                   (ns c"Extension process exited. Reload extensions to recover."))))
+        (let [length (msg u64 (.received w) (sel c"length") [])
+              bytes (msg (ptr i8) (.received w) (sel c"bytes") [])
+              newline (if (= length 0) (nil) (memchr bytes 10 length))
+              (mut end) (if (= (p/cast i64 newline) 0) -1
+                            (- (p/cast i64 newline) (p/cast i64 bytes)))]
+          (when (>= (load end) 0)
+            (let [data
+                    (msg (ptr i8)
+                         (.received w)
+                         (sel c"subdataWithRange:")
+                         [Range]
+                         (Range :location 0 :length (p/cast u64 (load end))))
+                  string
+                    (msg (ptr i8)
+                         (msg (ptr i8) (class c"NSString") (sel c"alloc") [])
+                         (sel c"initWithData:encoding:")
+                         [(ptr i8) u64]
+                         data
+                         4)]
+              (consume! w index (u/parse string))
+              (release string)
+              (msg i64 (.received w) (sel c"setLength:") [u64] 0)))
+          (when (> length 4194304)
+            (stop! w (ns c"Extension response exceeded 4 MiB."))))
+        (when (and (.busy w) (> (CACurrentMediaTime) (.deadline w)))
+          (let [caller (.caller w)
+                command (store/get caller c"command")
+                operation (if (store/kind? command c"NSString") command (store/get caller c"op"))]
+            (stop! w
+                   (u/append (u/append (ns c"Extension timed out after 3 seconds during ") (u/text operation)) (ns c"."))))))))
+  (do))
+
+(defn valid-manifest? [(directory (ptr i8)) (manifest (ptr i8))] (-> bool)
+  (let [id (store/get manifest c"id")
+        entry (store/get manifest c"entry")
+        caps (store/get manifest c"capabilities")
+        (mut ok)
+          (and (= (store/value manifest c"apiVersion") 1.0)
+               (store/kind? id c"NSString")
+               (> (msg u64 id (sel c"length") []) 0)
+               (not (u/equal? id (ns c"."))) (not (u/equal? id (ns c"..")))
+               (<= (msg u64 id (sel c"length") []) 80)
+               (store/kind? entry c"NSString")
+               (u/equal? (msg (ptr i8) entry (sel c"lastPathComponent") [])
+                         entry)
+               (u/equal? (msg (ptr i8) entry (sel c"pathExtension") [])
+                         (ns c"js"))
+               (store/kind? caps c"NSArray")
+               (<= (store/count caps) 8)
+               (or (= (p/cast i64 (store/get manifest c"pipe")) 0)
+                   (store/kind? (store/get manifest c"pipe") c"NSString")))]
+    (when (store/kind? id c"NSString")
+      (let [bytes (utf8 id)]
+        (for [i 0 (p/cast i64 (strlen bytes))]
+          (let [c (load (index bytes i))]
+            (when (not (or (and (>= c (: 97 i8)) (<= c (: 122 i8)))
+                           (and (>= c (: 48 i8)) (<= c (: 57 i8)))
+                           (= c (: 46 i8))
+                           (= c (: 45 i8))))
+              (set! ok false))))))
+    (for [i 0 (store/count caps)]
+      (let [cap (store/at caps i)]
+        (when (not (or (u/equal? cap (ns c"panels"))
+                       (u/equal? cap (ns c"web.open"))
+                       (u/equal? cap (ns c"notifications"))
+                       (u/equal? cap (ns c"workspace.read"))
+                       (u/equal? cap (ns c"workspace.write"))
+                       (u/equal? cap (ns c"tasks.run"))
+                       (u/equal? cap (ns c"panes.manage"))
+                       (u/equal? cap (ns c"theme.select"))))
+          (set! ok false))))
+    (when (load ok)
+      (when (not (runtime/exists? (runtime/join directory (utf8 entry))))
+        (set! ok false)))
+    (load ok)))
+
+(defn load! [(directory (ptr i8)) (saved (ptr i8))] (-> bool)
+  (let [manifest
+          (u/parse (runtime/read-text (runtime/join directory c"manifest.json")))
+        entry (store/get manifest c"entry")]
+    (if (not (valid-manifest? directory manifest))
+        false
+        (let [w (alloc/box! (alloc/malloc-allocator) Worker (zeroed Worker))
+              task (new c"NSTask")
+              input-pipe (msg (ptr i8) (class c"NSPipe") (sel c"pipe") [])
+              output-pipe (msg (ptr i8) (class c"NSPipe") (sel c"pipe") [])
+              args (store/array)
+              bundled
+                (msg (ptr i8)
+                     (msg (ptr i8) (class c"NSBundle") (sel c"mainBundle") [])
+                     (sel c"pathForAuxiliaryExecutable:")
+                     [(ptr i8)]
+                     (ns c"lith-extension-worker"))
+              executable (if (= (p/cast i64 bundled) 0) (runtime/development-path c"build/lith-extension-worker") bundled)]
+          (store/add! args (u/resource c"runtime.js"))
+          (store/add! args (runtime/join directory (utf8 entry)))
+          (msg i64
+               task
+               (sel c"setExecutableURL:")
+               [(ptr i8)]
+               (msg (ptr i8)
+                    (class c"NSURL")
+                    (sel c"fileURLWithPath:")
+                    [(ptr i8)]
+                    executable))
+          (msg i64 task (sel c"setArguments:") [(ptr i8)] args)
+          (msg i64 task (sel c"setStandardInput:") [(ptr i8)] input-pipe)
+          (msg i64 task (sel c"setStandardOutput:") [(ptr i8)] output-pipe)
+          (set! (.saved w)
+                (u/retain (if (store/kind? saved c"NSDictionary")
+                              saved
+                              (store/dictionary))))
+          (set! (.task w) task)
+          (set! (.manifest w) (u/retain manifest))
+          (set! (.directory w) (u/retain directory))
+          (set! (.queue w) (new c"NSMutableArray"))
+          (set! (.received w) (new c"NSMutableData"))
+          (set! (.input w)
+                (u/retain (msg (ptr i8)
+                               input-pipe
+                               (sel c"fileHandleForWriting")
+                               [])))
+          (set! (.output w)
+                (u/retain (msg (ptr i8)
+                               output-pipe
+                               (sel c"fileHandleForReading")
+                               [])))
+          (let [out (msg i32 (.output w) (sel c"fileDescriptor") [])
+                in (msg i32 (.input w) (sel c"fileDescriptor") [])]
+            (fcntl out 4 (| (fcntl out 3) (: 4 i32)))
+            (fcntl in 4 (| (fcntl in 3) (: 4 i32))))
+          (if (= (msg i8 task (sel c"launchAndReturnError:") [(ptr i8)] (nil))
+                 (: 0 i8))
+              (do
+                (release (.saved w))
+                (release (.task w))
+                (release (.caller w))
+      (release (.manifest w))
+                (release (.directory w))
+                (release (.received w))
+                (release (.queue w))
+                (release (.input w))
+                (release (.output w))
+                (alloc/destroy [Worker] (alloc/malloc-allocator) w)
+                false)
+              (let [request (store/dictionary)]
+                (push! [(ptr Worker)] (workers) w)
+                (store/put! request c"op" (ns c"init"))
+                (store/put! request
+                            c"state"
+                            (if (store/kind? saved c"NSDictionary")
+                                saved
+                                (store/dictionary)))
+                (store/put! request c"theme" (theme/current))
+                (store/put! request c"themes" (themes))
+                (store/put! request c"capabilities" (store/get manifest c"capabilities"))
+                (queue! w request)))))))
+
+(defn setup! [(saved (ptr i8))] (-> void)
+  (set! (preserved)
+        (u/retain (if (store/kind? saved c"NSDictionary")
+                      saved
+                      (store/dictionary))))
+  (signal 13 (p/cast (ptr i8) 1))
+  (set! (workers) (al/ArrayList::new [(ptr Worker)] (alloc/malloc-allocator)))
+  (set! (events) (new c"NSMutableArray"))
+  (set! (catalog-cell) (new c"NSMutableArray"))
+  (refresh-themes!)
+  (let [bundles [c"extensions/essentials" c"extensions/editor" c"extensions/workbench" c"extensions/lab" c"extensions/themes"]]
+    (for [i 0 5] (discover! (u/resource (get bundles i)) saved true)))
+  (let [root (runtime/join (paths/root) c"extensions")
+        names (msg (ptr i8) (runtime/files) (sel c"contentsOfDirectoryAtPath:error:")
+                   [(ptr i8) (ptr i8)] root (nil))]
+    (for [i 0 (store/count names)]
+      (discover! (runtime/join root (utf8 (store/at names i))) saved false)))
+  (do))
+
+(defn snapshot [] (-> (ptr i8))
+  (let [d
+          (msg (ptr i8)
+               (msg (ptr i8) (load (preserved)) (sel c"mutableCopy") [])
+               (sel c"autorelease")
+               [])]
+    (for [i 0 (count)]
+      (let [w (at i)]
+        (when (!= (p/cast i64 (.saved w)) 0)
+          (store/put! d (utf8 (store/get (.manifest w) c"id")) (.saved w))
+          0)))
+    d))
+
+(defn dispose! [] (-> void)
+  (for [i 0 (count)]
+    (let [w (at i)]
+      (halt! w (ns c"Stopped"))
+      (msg i64 (.task w) (sel c"waitUntilExit") [])
+      (msg i64 (.input w) (sel c"closeFile") [])
+      (msg i64 (.output w) (sel c"closeFile") [])
+      (release (.task w))
+      (release (.input w))
+      (release (.output w))
+      (release (.received w))
+      (release (.queue w))
+      (release (.pending w))
+      (release (.caller w))
+      (release (.manifest w))
+      (release (.commands w))
+      (release (.observed w))
+      (release (.saved w))
+      (release (.directory w))
+      (release (.error w))
+      (alloc/destroy [Worker] (alloc/malloc-allocator) w)))
+  (release (load (catalog-cell)))
+  (free! (workers))
+  (release (load (events)))
+  (release (load (preserved)))
+  (do))
+
+(defn index-of [(id (ptr i8))] (-> i64)
+  (let [(mut result) -1]
+    (for [i 0 (count)]
+      (when (u/equal? id (store/get (.manifest (at i)) c"id")) (set! result i)))
+    (load result)))
+
+(defn html-url [(effect (ptr i8))] (-> (ptr i8))
+  (let [worker (index-of (store/get effect c"extension"))
+        path (store/get effect c"path")]
+    (if (and (>= worker 0) (store/kind? path c"NSString"))
+        (let [root
+                (msg (ptr i8)
+                     (.directory (at worker))
+                     (sel c"stringByResolvingSymlinksInPath")
+                     [])
+              file
+                (msg (ptr i8)
+                     (runtime/join root (utf8 path))
+                     (sel c"stringByResolvingSymlinksInPath")
+                     [])]
+          (if (and (!= (msg i8
+                            file
+                            (sel c"hasPrefix:")
+                            [(ptr i8)]
+                            (u/append root (ns c"/")))
+                       (: 0 i8))
+                   (u/equal? (msg (ptr i8) file (sel c"pathExtension") [])
+                             (ns c"html"))
+                   (runtime/exists? file))
+              (msg (ptr i8)
+                   (msg (ptr i8)
+                        (class c"NSURL")
+                        (sel c"fileURLWithPath:")
+                        [(ptr i8)]
+                        file)
+                   (sel c"absoluteString")
+                   [])
+              (nil)))
+        (nil))))
+
+(defn reply-event! [(w (ptr Worker)) (reply (ptr i8))] (-> void)
+  (when (store/kind? (store/get (.caller w) c"replyId") c"NSString")
+    (let [event (store/dictionary)]
+      (store/put! event c"op" (ns c"rpc"))
+      (store/put! event c"pane" (store/get (.caller w) c"pane"))
+      (store/put! event c"id" (store/get (.caller w) c"replyId"))
+      (store/put! event c"ok" (store/flag (store/flag? reply c"ok")))
+      (store/put! event c"value" (if (= (p/cast i64 (store/get reply c"result")) 0)
+        (msg (ptr i8) (class c"NSNull") (sel c"null") []) (store/get reply c"result")))
+      (when (not (store/flag? reply c"ok")) (store/put! event c"error" (u/text (store/get reply c"error"))))
+      (store/add! (load (events)) event) (do))))
+
+(defn catalog-cell [] (-> (ptr (ptr i8))) (p/alloc-static (ptr i8)))
+(defn preferences-path [] (-> (ptr i8)) (runtime/join (paths/root) c"extension-settings.json"))
+(defn preferences [] (-> (ptr i8))
+  (let [value (u/parse (runtime/read-text (preferences-path)))]
+    (if (store/kind? value c"NSDictionary") value (store/dictionary))))
+(defn set-disabled! [(id (ptr i8)) (disabled bool)] (-> bool)
+  (let [settings (preferences)]
+    (store/put! settings (utf8 id) (store/flag disabled))
+    (let [encoded (u/json settings)
+          success (!= (msg i8 encoded (sel c"writeToFile:atomically:encoding:error:")
+                         [(ptr i8) i8 u64 (ptr i8)] (preferences-path) (: 1 i8) 4 (nil)) (: 0 i8))]
+      (release encoded) success)))
+(defn discover! [(directory (ptr i8)) (saved (ptr i8)) (builtin bool)] (-> void)
+  (let [manifest (u/parse (runtime/read-text (runtime/join directory c"manifest.json")))
+        catalog (load (catalog-cell)) id (store/get manifest c"id") (mut duplicate) false]
+    (when (valid-manifest? directory manifest)
+      (for [i 0 (store/count catalog)]
+        (when (u/equal? id (store/get (store/at catalog i) c"id")) (set! duplicate true)))
+      (when (not (load duplicate))
+        (let [disabled (store/flag? (preferences) (utf8 id))]
+          (store/put! manifest c"disabled" (store/flag disabled))
+          (store/put! manifest c"builtin" (store/flag builtin))
+          (store/put! manifest c"directory" directory)
+          (store/add! catalog manifest)
+          (when (not disabled) (load! directory (store/get saved (utf8 id))) (do)))))))
+
+(extern renamex_np :cc (cc/C) [(ptr i8) (ptr i8) u32] (-> i32))
+(defn install-package! [(source (ptr i8)) (destination (ptr i8)) (id (ptr i8))] (-> bool)
+  (let [stage (runtime/join (paths/root) (utf8 (msg (ptr i8) (msg (ptr i8) (class c"NSUUID") (sel c"UUID") []) (sel c"UUIDString") [])))
+        copied (runtime/copy! source stage)
+        manifest (u/parse (runtime/read-text (runtime/join stage c"manifest.json")))
+        ready (and copied (valid-manifest? stage manifest) (u/equal? id (store/get manifest c"id")))
+        installed (and ready (= (renamex_np (utf8 stage) (utf8 destination)
+                         (if (runtime/exists? destination) (: 2 u32) (: 4 u32))) (: 0 i32)))]
+    (when (runtime/exists? stage) (runtime/remove! stage))
+    installed))
+(defn trash-package! [(entry (ptr i8))] (-> bool)
+  (and (store/kind? entry c"NSDictionary") (not (store/flag? entry c"builtin"))
+    (!= (msg i8 (runtime/files) (sel c"trashItemAtURL:resultingItemURL:error:")
+      [(ptr i8) (ptr i8) (ptr i8)]
+      (msg (ptr i8) (class c"NSURL") (sel c"fileURLWithPath:") [(ptr i8)] (store/get entry c"directory"))
+      (nil) (nil)) (: 0 i8))))

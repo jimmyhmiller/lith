@@ -1,0 +1,36 @@
+[package]
+name = "lith"
+entry = "src/main.coil"
+source-roots = ["src", "tests"]
+exclude = ["src/session/server.coil", "src/extension_worker.coil", "src/cli.coil"]
+[link]
+frameworks = ["AppKit", "WebKit", "JavaScriptCore", "QuartzCore", "CoreGraphics", "CoreFoundation", "Metal", "CoreText", "Carbon", "IOKit", "AudioToolbox", "AVFoundation", "IOSurface", "Security", "UniformTypeIdentifiers", "CoreServices", "Quartz"]
+libs = ["objc", "c++"]
+# What macOS shows when Lith asks for the microphone. Without it in the executable, asking
+# from a build outside an app bundle ends the process.
+flags = ["-Wl,-sectcreate,__TEXT,__info_plist,config/embedded-info.plist"]
+[native-dependencies]
+ghostty = { flags-command = "scripts/ghostty/link-flags.py internal" }
+ghostty-vt = { flags-command = "scripts/ghostty/link-flags.py vt" }
+[artifacts.session]
+kind = "executable"
+entry = "src/session/server.coil"
+out = "build/lith-session"
+optimization = 2
+native-dependencies = ["ghostty-vt"]
+[test]
+roots = ["tests"]
+suffixes = ["_test.coil"]
+[artifacts.extension-worker]
+kind = "executable"
+entry = "src/extension_worker.coil"
+out = "build/lith-extension-worker"
+frameworks = ["AppKit", "QuartzCore", "JavaScriptCore"]
+libs = ["objc"]
+
+[artifacts.cli]
+kind = "executable"
+entry = "src/cli.coil"
+out = "build/lith"
+frameworks = ["AppKit", "QuartzCore"]
+libs = ["objc"]

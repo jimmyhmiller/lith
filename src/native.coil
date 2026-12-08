@@ -1,0 +1,449 @@
+(module lith.native)
+(import "coil.cc" :as cc)
+(import "lith.objc" :use * :reexport)
+(import "coil.primitive" :as p)
+(import "coil.math" :use [min max])
+
+(defstruct Point [(x f64) (y f64)])
+
+(defstruct Size [(w f64) (h f64)])
+
+(defstruct Rect [(x f64) (y f64) (w f64) (h f64)])
+
+(defstruct Range [(location u64) (length u64)])
+
+(defstruct Transform
+  [(m11 f64)
+   (m12 f64)
+   (m13 f64)
+   (m14 f64)
+   (m21 f64)
+   (m22 f64)
+   (m23 f64)
+   (m24 f64)
+   (m31 f64)
+   (m32 f64)
+   (m33 f64)
+   (m34 f64)
+   (m41 f64)
+   (m42 f64)
+   (m43 f64)
+   (m44 f64)])
+
+(extern CATransform3DMakeTranslation :cc (cc/C) [f64 f64 f64] (-> Transform))
+
+(extern CATransform3DRotate
+        :cc
+        (cc/C)
+        [Transform f64 f64 f64 f64]
+        (-> Transform))
+
+(extern CATransform3DMakeScale :cc (cc/C) [f64 f64 f64] (-> Transform))
+
+(extern CATransform3DScale :cc (cc/C) [Transform f64 f64 f64] (-> Transform))
+
+(extern CATransform3DConcat :cc (cc/C) [Transform Transform] (-> Transform))
+
+(extern CATransform3DInvert :cc (cc/C) [Transform] (-> Transform))
+
+(extern CACurrentMediaTime :cc (cc/C) [] (-> f64))
+
+(extern objc_allocateClassPair :cc (cc/C) [(ptr i8) (ptr i8) u64] (-> (ptr i8)))
+
+(extern objc_registerClassPair :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern class_addMethod
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) (ptr i8)]
+        (-> bool))
+
+(extern class_addProtocol :cc (cc/C) [(ptr i8) (ptr i8)] (-> i8))
+
+(extern objc_getProtocol :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern objc_setAssociatedObject
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) (ptr i8) u64]
+        (-> void))
+
+(extern objc_getAssociatedObject :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(extern strlen :cc (cc/C) [(ptr i8)] (-> u64))
+
+(extern strcmp :cc (cc/C) [(ptr i8) (ptr i8)] (-> i32))
+
+(extern printf :cc (cc/C) [(ptr i8) ...] (-> i32))
+
+(extern getenv :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern setenv :cc (cc/C) [(ptr i8) (ptr i8) i32] (-> i32))
+
+(defn nil [] (-> (ptr i8))
+  (p/cast (ptr i8) 0))
+
+(defn ns [(s (ptr i8))] (-> (ptr i8))
+  (msg (ptr i8) (class c"NSString") (sel c"stringWithUTF8String:") [(ptr i8)] s))
+
+(defn utf8 [(s (ptr i8))] (-> (ptr i8))
+  (msg (ptr i8) s (sel c"UTF8String") []))
+
+(defn new [(name (ptr i8))] (-> (ptr i8))
+  (msg (ptr i8) (msg (ptr i8) (class name) (sel c"alloc") []) (sel c"init") []))
+
+(defn release [(obj (ptr i8))] (-> i64)
+  (msg i64 obj (sel c"release") []))
+
+(defn rect [(x f64) (y f64) (w f64) (h f64)] (-> Rect)
+  (Rect
+    :x x
+    :y y
+    :w w
+    :h h))
+
+(defn frame! [(view (ptr i8)) (r Rect)] (-> i64)
+  (msg i64 view (sel c"setFrame:") [Rect] r))
+
+(defn layer [(view (ptr i8))] (-> (ptr i8))
+  (msg (ptr i8) view (sel c"layer") []))
+
+(defn color [(r f64) (g f64) (b f64) (a f64)] (-> (ptr i8))
+  (msg (ptr i8)
+       (class c"NSColor")
+       (sel c"colorWithSRGBRed:green:blue:alpha:")
+       [f64 f64 f64 f64]
+       r
+       g
+       b
+       a))
+
+(defn background! [(view (ptr i8)) (r f64) (g f64) (b f64)] (-> i64)
+  (msg i64
+       (layer view)
+       (sel c"setBackgroundColor:")
+       [(ptr i8)]
+       (msg (ptr i8) (color r g b 1.0) (sel c"CGColor") [])))
+
+;;; A view of class VIEW-CLASS in PARENT at R, backed by a layer of class KIND.
+(defn class-layer-view [(parent (ptr i8))
+                        (r Rect)
+                        (view-class (ptr i8))
+                        (kind (ptr i8))] (-> (ptr i8))
+  (let [v
+          (msg (ptr i8)
+               (msg (ptr i8) view-class (sel c"alloc") [])
+               (sel c"initWithFrame:")
+               [Rect]
+               r)]
+    (do
+      (msg i64
+           v
+           (sel c"setLayer:")
+           [(ptr i8)]
+           (msg (ptr i8) (class kind) (sel c"layer") []))
+      (msg i64 v (sel c"setWantsLayer:") [i8] (: 1 i8))
+      (msg i64 parent (sel c"addSubview:") [(ptr i8)] v)
+      (release v)
+      v)))
+
+(defn layer-view [(parent (ptr i8)) (r Rect) (kind (ptr i8))] (-> (ptr i8))
+  (class-layer-view parent r (class c"NSView") kind))
+
+(defn view [(parent (ptr i8)) (r Rect)] (-> (ptr i8))
+  (layer-view parent r c"CALayer"))
+
+;;; Text styling a theme supplies (see lith.theme push-text-style!). Until one does,
+;;; labels use the system font at its nominal size and AppKit's label colors.
+(defstruct TextStyle [(text (ptr i8)) (muted (ptr i8)) (family (ptr i8)) (scale f64)])
+(defn text-style [] (-> (ptr TextStyle)) (p/alloc-static TextStyle))
+(defn ui-scale [] (-> f64)
+  (if (> (.scale (text-style)) 0.0) (.scale (text-style)) 1.0))
+;;; Install a text style; returns the UI scale it replaced.
+(defn text-style! [(text (ptr i8)) (muted (ptr i8)) (family (ptr i8)) (scale f64)] (-> f64)
+  (let [s (text-style) prior (ui-scale)]
+    (msg i64 text (sel c"retain") []) (msg i64 muted (sel c"retain") []) (msg i64 family (sel c"retain") [])
+    (release (.text s)) (release (.muted s)) (release (.family s))
+    (set! (.text s) text) (set! (.muted s) muted) (set! (.family s) family) (set! (.scale s) scale)
+    prior))
+
+;;; The theme's UI font at exactly SIZE points; WEIGHT is an NSFontWeight.
+(defn ui-font-exact [(size f64) (weight f64)] (-> (ptr i8))
+  (let [family (.family (text-style))]
+    (if (= (p/cast i64 family) 0)
+      (msg (ptr i8) (class c"NSFont") (sel c"systemFontOfSize:weight:") [f64 f64] size weight)
+      (let [traits (new c"NSMutableDictionary") attributes (new c"NSMutableDictionary")]
+        (msg i64 traits (sel c"setObject:forKey:") [(ptr i8) (ptr i8)]
+             (msg (ptr i8) (class c"NSNumber") (sel c"numberWithDouble:") [f64] weight) (ns c"NSCTFontWeightTrait"))
+        (msg i64 attributes (sel c"setObject:forKey:") [(ptr i8) (ptr i8)] family (ns c"NSFontFamilyAttribute"))
+        (msg i64 attributes (sel c"setObject:forKey:") [(ptr i8) (ptr i8)] traits (ns c"NSCTFontTraitsAttribute"))
+        (let [font (msg (ptr i8) (class c"NSFont") (sel c"fontWithDescriptor:size:") [(ptr i8) f64]
+                        (msg (ptr i8) (class c"NSFontDescriptor") (sel c"fontDescriptorWithFontAttributes:") [(ptr i8)] attributes)
+                        size)]
+          (release traits) (release attributes)
+          ;; Themes are validated to name installed families, so this cannot be nil.
+          (when (= (p/cast i64 font) 0) (panic "ui-font: the theme's UI font family did not load"))
+          font)))))
+;;; The theme's UI font for text designed at SIZE points, scaled by fonts.ui.size.
+(defn ui-font [(size f64) (weight f64)] (-> (ptr i8))
+  (ui-font-exact (* size (ui-scale)) weight))
+
+;;; Re-derive a label's font after the UI style changed from scale PRIOR.
+(defn restyle-font! [(v (ptr i8)) (prior f64)] (-> void)
+  (let [font (msg (ptr i8) v (sel c"font") [])
+        traits (msg (ptr i8) (msg (ptr i8) font (sel c"fontDescriptor") []) (sel c"objectForKey:") [(ptr i8)]
+                    (ns c"NSCTFontTraitsAttribute"))
+        weight (msg (ptr i8) traits (sel c"objectForKey:") [(ptr i8)] (ns c"NSCTFontWeightTrait"))]
+    (when (!= (p/cast i64 font) 0)
+      (msg i64 v (sel c"setFont:") [(ptr i8)]
+           (ui-font (/ (msg f64 font (sel c"pointSize") []) prior)
+                    (if (= (p/cast i64 weight) 0) 0.0 (msg f64 weight (sel c"doubleValue") [])))) (do))
+    (do)))
+
+;;; Muted labels carry this identifier so restyling keeps them muted.
+(defn muted-id [] (-> (ptr i8)) (ns c"lith.muted"))
+(defn muted-label? [(v (ptr i8))] (-> bool)
+  (!= (msg i8 (msg (ptr i8) v (sel c"identifier") []) (sel c"isEqual:") [(ptr i8)] (muted-id)) (: 0 i8)))
+
+(defn label [(parent (ptr i8))
+             (value (ptr i8))
+             (r Rect)
+             (size f64)
+             (muted bool)] (-> (ptr i8))
+  (let [v
+          (msg (ptr i8)
+               (class c"NSTextField")
+               (sel c"labelWithString:")
+               [(ptr i8)]
+               (ns value))
+        style (text-style)
+        tint (if muted (.muted style) (.text style))]
+    (do
+      (frame! v r)
+      (msg i64 v (sel c"setAutoresizingMask:") [u64] 8)
+      (msg i64 v (sel c"setFont:") [(ptr i8)] (ui-font size 0.2))
+      (when muted (msg i64 v (sel c"setIdentifier:") [(ptr i8)] (muted-id)) (do))
+      (msg i64
+           v
+           (sel c"setTextColor:")
+           [(ptr i8)]
+           (if (!= (p/cast i64 tint) 0) tint
+               (if muted (msg (ptr i8) (class c"NSColor") (sel c"secondaryLabelColor") [])
+                         (msg (ptr i8) (class c"NSColor") (sel c"labelColor") []))))
+      (msg i64 parent (sel c"addSubview:") [(ptr i8)] v)
+      v)))
+
+;;; R moved to lie within AREA, and made smaller only where it does not fit.
+(defn fit-rect [(r Rect) (area Rect)] (-> Rect)
+  (let [w (min (.w r) (.w area))
+        h (min (.h r) (.h area))]
+    (rect (max (.x area) (min (.x r) (- (+ (.x area) (.w area)) w)))
+          (max (.y area) (min (.y r) (- (+ (.y area) (.h area)) h)))
+          w
+          h)))
+
+(defn method! [(cls (ptr i8)) (name (ptr i8)) (fn (ptr i8)) (encoding (ptr i8))]
+  (-> i8)
+  (p/cast i8 (if (class_addMethod cls (sel name) fn encoding) 1 0)))
+
+(defn transaction! [(duration f64)] (-> i64)
+  (do
+    (msg i64 (class c"CATransaction") (sel c"begin") [])
+    (msg i64
+         (class c"CATransaction")
+         (sel c"setAnimationDuration:")
+         [f64]
+         duration)))
+
+(defn commit! [] (-> i64)
+  (msg i64 (class c"CATransaction") (sel c"commit") []))
+
+(extern CATransform3DTranslate
+        :cc
+        (cc/C)
+        [Transform f64 f64 f64]
+        (-> Transform))
+
+;;; A named Core Animation timing curve, such as "easeInEaseOut".
+(defn timing [(name (ptr i8))] (-> (ptr i8))
+  (msg (ptr i8)
+       (class c"CAMediaTimingFunction")
+       (sel c"functionWithName:")
+       [(ptr i8)]
+       (ns name)))
+
+;;; The ease-out cubic curve, 1 - (1 - t)^3.
+(defn ease-out-cubic [] (-> (ptr i8))
+  (msg (ptr i8)
+       (class c"CAMediaTimingFunction")
+       (sel c"functionWithControlPoints::::")
+       [f32 f32 f32 f32]
+       (: 0.33 f32)
+       (: 1.0 f32)
+       (: 0.68 f32)
+       (: 1.0 f32)))
+
+;;; Fade view V to OPACITY over DURATION, easing in and out from however
+;;; opaque it is shown now. The view's alpha holds the opacity it ends at.
+(defn fade-view! [(v (ptr i8)) (opacity f64) (duration f64)] (-> void)
+  (let [l (layer v)
+        shown (msg (ptr i8) l (sel c"presentationLayer") [])
+        from (msg f32 (if (= (p/cast i64 shown) 0) l shown) (sel c"opacity") [])]
+    (transaction! 0.0)
+    (msg i64
+         (class c"CATransaction")
+         (sel c"setDisableActions:")
+         [i8]
+         (: 1 i8))
+    (msg i64 v (sel c"setAlphaValue:") [f64] opacity)
+    (if (> duration 0.0)
+        (let [a
+                (msg (ptr i8)
+                     (class c"CABasicAnimation")
+                     (sel c"animationWithKeyPath:")
+                     [(ptr i8)]
+                     (ns c"opacity"))]
+          (msg i64
+               a
+               (sel c"setFromValue:")
+               [(ptr i8)]
+               (msg (ptr i8)
+                    (class c"NSNumber")
+                    (sel c"numberWithFloat:")
+                    [f32]
+                    from))
+          (msg i64
+               a
+               (sel c"setToValue:")
+               [(ptr i8)]
+               (msg (ptr i8)
+                    (class c"NSNumber")
+                    (sel c"numberWithFloat:")
+                    [f32]
+                    (p/cast f32 opacity)))
+          (msg i64 a (sel c"setDuration:") [f64] duration)
+          (msg i64
+               a
+               (sel c"setTimingFunction:")
+               [(ptr i8)]
+               (timing c"easeInEaseOut"))
+          (msg i64
+               l
+               (sel c"addAnimation:forKey:")
+               [(ptr i8) (ptr i8)]
+               a
+               (ns c"fade")))
+        (msg i64 l (sel c"removeAnimationForKey:") [(ptr i8)] (ns c"fade")))
+    (commit!)
+    (do)))
+
+(defn transform! [(l (ptr i8)) (t Transform) (duration f64)] (-> i64)
+  (eased-transform! l t duration (timing c"easeInEaseOut") 0.0))
+
+;;; Move layer L to transform T over DURATION along CURVE, from wherever it
+;;; is shown now, starting DELAY seconds from now.
+(defn eased-transform! [(l (ptr i8))
+                        (t Transform)
+                        (duration f64)
+                        (curve (ptr i8))
+                        (delay f64)] (-> i64)
+  (let [shown (msg (ptr i8) l (sel c"presentationLayer") [])]
+    (tween! l
+            (msg Transform
+                 (if (= (p/cast i64 shown) 0) l shown)
+                 (sel c"transform")
+                 [])
+            t
+            duration
+            curve
+            delay)))
+
+;;; Move layer L from transform START to T over DURATION along CURVE,
+;;; starting DELAY seconds from now and held at START until then.
+(defn tween! [(l (ptr i8))
+              (start Transform)
+              (t Transform)
+              (duration f64)
+              (curve (ptr i8))
+              (delay f64)] (-> i64)
+  (do
+    (transaction! 0.0)
+    (msg i64
+         (class c"CATransaction")
+         (sel c"setDisableActions:")
+         [i8]
+         (: 1 i8))
+    (msg i64 l (sel c"setTransform:") [Transform] t)
+    (if (> duration 0.0)
+        (let [a
+                (msg (ptr i8)
+                     (class c"CABasicAnimation")
+                     (sel c"animationWithKeyPath:")
+                     [(ptr i8)]
+                     (ns c"transform"))]
+          (do
+            (msg i64
+                 a
+                 (sel c"setFromValue:")
+                 [(ptr i8)]
+                 (msg (ptr i8)
+                      (class c"NSValue")
+                      (sel c"valueWithCATransform3D:")
+                      [Transform]
+                      start))
+            (msg i64
+                 a
+                 (sel c"setToValue:")
+                 [(ptr i8)]
+                 (msg (ptr i8)
+                      (class c"NSValue")
+                      (sel c"valueWithCATransform3D:")
+                      [Transform]
+                      t))
+            (msg i64 a (sel c"setDuration:") [f64] duration)
+            (msg i64
+                 a
+                 (sel c"setTimingFunction:")
+                 [(ptr i8)]
+                 curve)
+            (when (> delay 0.0)
+              ; Held at the start until it begins.
+              (msg i64
+                   a
+                   (sel c"setBeginTime:")
+                   [f64]
+                   (+ (CACurrentMediaTime) delay))
+              (msg i64 a (sel c"setFillMode:") [(ptr i8)] (ns c"backwards"))
+              0)
+            (msg i64
+                 l
+                 (sel c"addAnimation:forKey:")
+                 [(ptr i8) (ptr i8)]
+                 a
+                 (ns c"workspace-transition"))))
+        (msg i64
+             l
+             (sel c"removeAnimationForKey:")
+             [(ptr i8)]
+             (ns c"workspace-transition")))
+    (commit!)))
+
+;;; Non-variadic Foundation formatting keeps the Objective-C/C ABI explicit.
+(defn indexed-string [(prefix (ptr i8)) (value i64) (suffix (ptr i8))]
+  (-> (ptr i8))
+  (msg (ptr i8)
+       (msg (ptr i8)
+            (ns prefix)
+            (sel c"stringByAppendingString:")
+            [(ptr i8)]
+            (msg (ptr i8)
+                 (msg (ptr i8)
+                      (class c"NSNumber")
+                      (sel c"numberWithLongLong:")
+                      [i64]
+                      value)
+                 (sel c"stringValue")
+                 []))
+       (sel c"stringByAppendingString:")
+       [(ptr i8)]
+       (ns suffix)))

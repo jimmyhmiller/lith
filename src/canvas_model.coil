@@ -1,0 +1,397 @@
+(module lith.canvas-model)
+(import "coil.cc" :as cc)
+(import "lith.native" :use [Point Rect rect])
+(import "coil.alloc" :as alloc)
+(import "coil.arraylist" :as al)
+(import "coil.math" :use [Float max])
+(import "coil.primitive" :as p)
+
+(extern exp :cc (cc/C) [f64] (-> f64))
+
+;;; Canvas coordinates use top-left origin and positive-down y, independently
+;;; of AppKit's bottom-left coordinates. Lith clamps the camera at the top-left
+;;; origin; the canvas extends without a right or bottom boundary.
+(defstruct Camera [(x f64) (y f64) (zoom f64)])
+
+(defstruct Edges [(left f64) (right f64) (top f64) (bottom f64)])
+
+(defn camera [] (-> Camera)
+  (Camera
+    :x 0.0
+    :y 0.0
+    :zoom 1.0))
+
+(defn clamp [(x f64) (low f64) (high f64)] (-> f64)
+  (cond (< x low) low (> x high) high :else x))
+
+(defn screen-to-world [(c Camera) (point Point)] (-> Point)
+  (Point
+    :x (+ (.x c) (/ (.x point) (.zoom c)))
+    :y (+ (.y c) (/ (.y point) (.zoom c)))))
+
+(defn project [(c Camera) (bounds Rect)] (-> Rect)
+  (rect (* (- (.x bounds) (.x c)) (.zoom c))
+        (* (- (.y bounds) (.y c)) (.zoom c))
+        (* (.w bounds) (.zoom c))
+        (* (.h bounds) (.zoom c))))
+
+(defn contains? [(r Rect) (pt Point)] (-> bool)
+  (and (and (>= (.x pt) (.x r)) (< (.x pt) (+ (.x r) (.w r))))
+       (and (>= (.y pt) (.y r)) (< (.y pt) (+ (.y r) (.h r))))))
+
+(defn visible? [(r Rect) (width f64) (height f64)] (-> bool)
+  (and (and (> (+ (.x r) (.w r)) 0.0) (< (.x r) width))
+       (and (> (+ (.y r) (.h r)) 0.0) (< (.y r) height))))
+
+(defn zoom-at [(c Camera) (anchor Point) (factor f64)] (-> Camera)
+  (let [world (screen-to-world c anchor)
+        zoom (clamp (* (.zoom c) factor) 0.2 4.0)]
+    (clamp-camera (Camera
+                    :x (- (.x world) (/ (.x anchor) zoom))
+                    :y (- (.y world) (/ (.y anchor) zoom))
+                    :zoom zoom))))
+
+(defn edges [(c Camera) (width f64) (height f64) (distance f64)] (-> Edges)
+  (Edges
+    :left (clamp (/ (.x c) distance) 0.0 1.0)
+    :right (clamp (/ (- 0.0 (+ (.x c) (/ width (.zoom c)))) distance) 0.0 1.0)
+    :top (clamp (/ (.y c) distance) 0.0 1.0)
+    :bottom (clamp (/ (- 0.0 (+ (.y c) (/ height (.zoom c)))) distance) 0.0 1.0)))
+
+(extern pow :cc (cc/C) [f64 f64] (-> f64))
+
+(defn clamp-camera [(c Camera)] (-> Camera)
+  (Camera
+    :x (if (< (.x c) 0.0) 0.0 (.x c))
+    :y (if (< (.y c) 0.0) 0.0 (.y c))
+    :zoom (.zoom c)))
+
+(defn pan-by [(c Camera) (dx f64) (dy f64)] (-> Camera)
+  (clamp-camera (Camera
+                  :x (- (.x c) (/ dx (.zoom c)))
+                  :y (- (.y c) (/ dy (.zoom c)))
+                  :zoom (.zoom c))))
+
+;;; Winit converts precise AppKit deltas to physical pixels; Lith consumes those
+;;; directly. Discrete wheel ticks become 16 pixels. Preserve that sensitivity.
+(defn wheel-scale [(precise bool) (backing-scale f64)] (-> f64)
+  (if precise backing-scale 16.0))
+
+(defn wheel-route [(command bool) (option bool) (zoom-enabled bool)] (-> i64)
+  (if command (if (and option zoom-enabled) 2 1) 0))
+
+(defn wheel-factor [(pixels f64)] (-> f64)
+  (pow 1.08 (/ pixels 16.0)))
+
+(defn pinch-factor [(delta f64)] (-> f64)
+  (let [factor (+ 1.0 (* delta 3.5))] (if (< factor 0.01) 0.01 factor)))
+
+(defn reset-zoom [(c Camera)] (-> Camera)
+  (clamp-camera (Camera
+                  :x (.x c)
+                  :y (.y c)
+                  :zoom 1.0)))
+
+;;; Where a new pane goes: centered in what the camera shows now, at its usual
+;;; 680×500 size unless the view is smaller, so creating a pane never moves the canvas.
+(defn placement-in-view [(c Camera) (width f64) (height f64)] (-> Rect)
+  (let [view-w (/ width (.zoom c))
+        view-h (/ height (.zoom c))
+        w (clamp (- view-w 48.0) 340.0 680.0)
+        h (clamp (- view-h 48.0) 240.0 500.0)]
+    (rect (max 0.0 (+ (.x c) (/ (- view-w w) 2.0)))
+          (max 0.0 (+ (.y c) (/ (- view-h h) 2.0)))
+          w
+          h)))
+
+;;; Whether A and B come closer than GAP.
+(defn crowded? [(a Rect) (b Rect) (gap f64)] (-> bool)
+  (and (< (.x a) (+ (.x b) (.w b) gap)) (< (.x b) (+ (.x a) (.w a) gap))
+       (< (.y a) (+ (.y b) (.h b) gap)) (< (.y b) (+ (.y a) (.h a) gap))))
+
+(defn clear-of? [(r Rect) (taken (slice Rect)) (gap f64)] (-> bool)
+  (let [(mut clear) true]
+    (for [i 0 (len taken)]
+      (when (crowded? r (get taken i) gap) (set! clear false)))
+    (load clear)))
+
+;;; The place nearest WANTED, at its size, that is clear of every pane in TAKEN by GAP.
+;;; Such a place touches WANTED's own edges or a pane's, and there is always one to the
+;;; right of them all.
+(defn free-place [(wanted Rect) (taken (slice Rect)) (gap f64)] (-> Rect)
+  (if (clear-of? wanted taken gap)
+      wanted
+      (let [(mut best) wanted
+            (mut distance) -1.0
+            n (len taken)]
+        (for [i 0 (+ 1 (* 2 n))]
+          (for [j 0 (+ 1 (* 3 n))]
+            (let [beside (get taken (% (/ (max 0 (- i 1)) 2) n))
+                  level (get taken (% (/ (max 0 (- j 1)) 3) n))
+                  x (cond (= i 0) (.x wanted)
+                          (= (% i 2) 1) (+ (.x beside) (.w beside) gap)
+                          :else (- (.x beside) (.w wanted) gap))
+                  y (cond (= j 0) (.y wanted)
+                          (= (% j 3) 1) (.y level)
+                          (= (% j 3) 2) (+ (.y level) (.h level) gap)
+                          :else (- (.y level) (.h wanted) gap))
+                  place (rect x y (.w wanted) (.h wanted))
+                  dx (- x (.x wanted))
+                  dy (- y (.y wanted))
+                  away (+ (* dx dx) (* dy dy))]
+              (when (and (>= x 0.0) (>= y 0.0)
+                         (or (< (load distance) 0.0) (< away (load distance)))
+                         (clear-of? place taken gap))
+                (set! best place)
+                (set! distance away)))))
+        (load best))))
+
+(defn jump-to-pane [(bounds Rect)] (-> Camera)
+  (clamp-camera (Camera
+                  :x (- (.x bounds) 24.0)
+                  :y (- (.y bounds) 24.0)
+                  :zoom 1.0)))
+
+;;; Keep the originally grabbed world-space point attached to the cursor,
+;;; even when the camera moves or zooms without a mouse-motion event.
+;;; BOUNDS moved, if needed, so its origin is not above or left of the world
+;;; origin. The camera never pans past the origin, so a pane there could not be
+;;; reached.
+(defn reachable [(bounds Rect)] (-> Rect)
+  (rect (if (< (.x bounds) 0.0) 0.0 (.x bounds))
+        (if (< (.y bounds) 0.0) 0.0 (.y bounds))
+        (.w bounds)
+        (.h bounds)))
+
+;;; The edges a resize drags, as a set of bits. World y grows downward, so the
+;;; top edge is the pane's smallest y.
+(const EDGE-TOP 1)
+
+(const EDGE-BOTTOM 2)
+
+(const EDGE-LEFT 4)
+
+(const EDGE-RIGHT 8)
+
+;;; A pane's header height. Its close button is the square at its right end.
+(const HEADER 28.0)
+
+(defn in-header? [(y f64)] (-> bool)
+  (< y HEADER))
+
+(defn on-close? [(w f64) (x f64) (y f64)] (-> bool)
+  (and (in-header? y) (> x (- w HEADER))))
+
+;;; Whether a secondary click at the pane-local point (X, Y) of a pane W×H opens the
+;;; pane's menu, as in Lith: on a pinned pane anywhere, since its chrome is hidden; on any
+;;; other only on its chrome, the header and the resize band, since its content takes
+;;; clicks of its own. BAND is the resize band's width, as for edges-at.
+(defn opens-pane-menu? [(pinned bool)
+                        (w f64)
+                        (h f64)
+                        (x f64)
+                        (y f64)
+                        (band f64)] (-> bool)
+  (or pinned (in-header? y) (!= (edges-at w h x y band) 0)))
+
+;;; The edges within BAND of the pane-local point (X, Y) in a pane of size W×H;
+;;; two at a corner, 0 away from every edge. BAND grows as the canvas zooms out, so
+;;; the top edge stops at a third of the header, which must stay there to drag by.
+(defn edges-at [(w f64) (h f64) (x f64) (y f64) (band f64)] (-> i64)
+  (+ (if (< y (min band (/ HEADER 3.0))) EDGE-TOP 0)
+     (if (> y (- h band)) EDGE-BOTTOM 0)
+     (if (< x band) EDGE-LEFT 0)
+     (if (> x (- w band)) EDGE-RIGHT 0)))
+
+;;; EDGES as an NSCursorFrameResizePosition, whose bits are not in the same order.
+(defn cursor-position [(edges i64)] (-> u64)
+  (p/cast u64
+          (+ (if (edge? edges EDGE-TOP) 1 0)
+             (if (edge? edges EDGE-LEFT) 2 0)
+             (if (edge? edges EDGE-BOTTOM) 4 0)
+             (if (edge? edges EDGE-RIGHT) 8 0))))
+
+(defn edge? [(edges i64) (edge i64)] (-> bool)
+  (!= (& edges edge) 0))
+
+;;; One axis of a resize: the span from START with length LEN, its near edge
+;;; moved by D when NEAR, its far edge when FAR. The opposite edge stays put,
+;;; the length stays within the pane limits, and the start stays at or past 0.
+(defstruct Span [(start f64) (len f64)])
+
+(defn resized-span [(start f64)
+                    (len f64)
+                    (d f64)
+                    (near bool)
+                    (far bool)
+                    (low f64)] (-> Span)
+  (cond far (Span :start start :len (clamp (+ len d) low 4096.0))
+        near
+          (let [end (+ start len)
+                moved (clamp (- len d) low 4096.0)
+                at (- end moved)]
+            (if (< at 0.0)
+                (Span :start 0.0 :len end)
+                (Span :start at :len moved)))
+        :else (Span :start start :len len)))
+
+;;; BOUNDS after dragging from START-WORLD to POINTER: moved when EDGES is 0,
+;;; otherwise resized by the edges it names.
+(defn dragged-bounds [(camera Camera)
+                      (start-world Point)
+                      (pointer Point)
+                      (bounds Rect)
+                      (edges i64)] (-> Rect)
+  (let [world (screen-to-world camera pointer)
+        dx (- (.x world) (.x start-world))
+        dy (- (.y world) (.y start-world))]
+    (if (= edges 0)
+        (reachable (rect (+ (.x bounds) dx)
+                         (+ (.y bounds) dy)
+                         (.w bounds)
+                         (.h bounds)))
+        (let [across
+                (resized-span (.x bounds)
+                              (.w bounds)
+                              dx
+                              (edge? edges EDGE-LEFT)
+                              (edge? edges EDGE-RIGHT)
+                              320.0)
+              down
+                (resized-span (.y bounds)
+                              (.h bounds)
+                              dy
+                              (edge? edges EDGE-TOP)
+                              (edge? edges EDGE-BOTTOM)
+                              180.0)]
+          (rect (.start across) (.start down) (.len across) (.len down))))))
+
+;;; Exposé, after Lith's: every pane spread into a grid at once, each a
+;;; thumbnail in the cell nearest where it lies on screen.
+(defstruct Grid [(cols i64) (rows i64)])
+
+;;; Exposé's inset from the canvas edges, and the share of each cell left
+;;; around its thumbnail.
+(const EXPOSE-PAD 44.0)
+
+(const EXPOSE-GUTTER 0.14)
+
+;;; A grid for N panes over a W×H region: about sqrt(N) columns, more of them
+;;; as the region grows wider.
+(defn expose-grid [(n i64) (w f64) (h f64)] (-> Grid)
+  (let [aspect (max (/ w (max h 1.0)) 0.01)
+        cols
+          (min (max (p/cast i64 (+ (sqrt (* (p/cast f64 n) aspect)) 0.5)) 1)
+               (max n 1))]
+    (Grid :cols cols :rows (/ (+ n (- cols 1)) cols))))
+
+;;; The cell of GRID nearest a point at fraction (NX, NY) of the panes' span.
+(defn wanted-cell [(grid Grid) (nx f64) (ny f64)] (-> i64)
+  (let [col
+          (p/cast i64
+                  (+ (* (clamp nx 0.0 1.0) (p/cast f64 (- (.cols grid) 1)))
+                     0.5))
+        row
+          (p/cast i64
+                  (+ (* (clamp ny 0.0 1.0) (p/cast f64 (- (.rows grid) 1)))
+                     0.5))]
+    (+ (* (min row (- (.rows grid) 1)) (.cols grid))
+       (min col (- (.cols grid) 1)))))
+
+;;; The free cell of GRID nearest CELL, the earliest by row then column when
+;;; several are as near.
+(defn nearest-free [(grid Grid) (taken (al/ArrayList bool)) (cell i64)] (-> i64)
+  (if (not (get taken cell))
+      cell
+      (let [cols (.cols grid)
+            want-row (p/cast f64 (/ cell cols))
+            want-col (p/cast f64 (% cell cols))
+            (mut best) -1
+            (mut best-d) 0.0]
+        (for [i 0 (* cols (.rows grid))]
+          (when (not (get taken i))
+            (let [dr (- (p/cast f64 (/ i cols)) want-row)
+                  dc (- (p/cast f64 (% i cols)) want-col)
+                  d (+ (* dr dr) (* dc dc))]
+              (when (or (< (load best) 0) (< d (load best-d)))
+                (set! best i)
+                (set! best-d d)))))
+        (when (< (load best) 0)
+          (panic "expose: the grid has fewer cells than panes"))
+        (load best))))
+
+;;; The grid cell of each pane whose on-screen center is in CENTERS. Each
+;;; wants the cell matching where it lies among the others, top-left to
+;;; top-left; a pane whose cell is taken gets the nearest free one. Panes
+;;; claim cells by the cell they want, then by order, so one layout always
+;;; gives the same grid.
+(defn expose-cells [(centers (slice Point)) (grid Grid)] (-> (al/ArrayList i64))
+  (let [a (alloc/malloc-allocator)
+        n (len centers)
+        (mut cells) (al/ArrayList::new [i64] a)
+        (mut wanted) (al/ArrayList::new [i64] a)
+        (mut taken) (al/ArrayList::new [bool] a)
+        (mut low-x) 0.0
+        (mut low-y) 0.0
+        (mut high-x) 0.0
+        (mut high-y) 0.0]
+    (for [i 0 n]
+      (let [c (get centers i)]
+        (when (or (= i 0) (< (.x c) (load low-x))) (set! low-x (.x c)))
+        (when (or (= i 0) (< (.y c) (load low-y))) (set! low-y (.y c)))
+        (when (or (= i 0) (> (.x c) (load high-x))) (set! high-x (.x c)))
+        (when (or (= i 0) (> (.y c) (load high-y))) (set! high-y (.y c)))))
+    (for [i 0 n]
+      (let [c (get centers i)]
+        (push! (mut cells) -1)
+        (push! (mut wanted)
+               (wanted-cell grid
+                            (/ (- (.x c) (load low-x))
+                               (max (- (load high-x) (load low-x)) 1.0))
+                            (/ (- (.y c) (load low-y))
+                               (max (- (load high-y) (load low-y)) 1.0))))))
+    (for [i 0 (* (.cols grid) (.rows grid))]
+      (push! (mut taken) false))
+    (for [k 0 n]
+      (let [(mut next) -1]
+        (for [i 0 n]
+          (when (and (< (get cells i) 0)
+                     (or (< (load next) 0)
+                         (< (get wanted i) (get wanted (load next)))))
+            (set! next i)))
+        (let [cell (nearest-free grid taken (get wanted (load next)))]
+          (set! (mut taken) cell true)
+          (set! (mut cells) (load next) cell))))
+    (free! (mut wanted))
+    (free! (mut taken))
+    cells))
+
+;;; Where Exposé shows a pane of on-screen size W×H in CELL of GRID over
+;;; REGION: centered in the cell, shrunk to fit inside its gutter, and never
+;;; grown.
+(defn expose-slot [(grid Grid) (region Rect) (cell i64) (w f64) (h f64)]
+  (-> Rect)
+  (let [cell-w (/ (.w region) (p/cast f64 (.cols grid)))
+        cell-h (/ (.h region) (p/cast f64 (.rows grid)))
+        cx (+ (.x region) (* cell-w (+ (p/cast f64 (% cell (.cols grid))) 0.5)))
+        cy (+ (.y region) (* cell-h (+ (p/cast f64 (/ cell (.cols grid))) 0.5)))
+        k
+          (min (min (/ (* cell-w (- 1.0 EXPOSE-GUTTER)) (max w 1.0))
+                    (/ (* cell-h (- 1.0 EXPOSE-GUTTER)) (max h 1.0)))
+               1.0)]
+    (rect (- cx (* 0.5 w k)) (- cy (* 0.5 h k)) (* w k) (* h k))))
+
+;;; Own an entire native gesture, including its momentum tail. 0 is idle,
+;;; 1 is canvas, 2 is native content. Phase-less wheels have no end event;
+;;; an idle gap separates their bursts. Phased gestures never time out mid-pan.
+(defstruct Gesture [(owner i64) (time f64) (phased bool)])
+(defn gesture-step [(prior Gesture) (canvas bool) (phase u64) (momentum u64) (time f64)] (-> Gesture)
+  (let [phased (or (!= phase 0) (!= momentum 0))
+        begins (!= (& phase 33) 0)
+        fresh (or (= (.owner prior) 0) begins
+                  (and (not phased) (or (.phased prior) (> (- time (.time prior)) 0.2))))]
+    (Gesture :owner (if fresh (if canvas 1 2) (.owner prior))
+             :time time :phased phased)))
+(defn gesture-finished? [(phase u64) (momentum u64)] (-> bool)
+  ;; Finger-up (phase ended) retains ownership for the following momentum.
+  (or (!= (& phase 16) 0) (!= (& momentum 24) 0)))

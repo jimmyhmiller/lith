@@ -1,0 +1,35 @@
+{
+  "agents": [
+    {
+      "id": "claude",
+      "name": "Claude",
+      "program": "claude",
+      "speaks": "claude",
+      "command": "claude -p --add-dir {plugins} --append-system-prompt-file {guide} --input-format stream-json --output-format stream-json --verbose --include-partial-messages --permission-prompt-tool stdio",
+      "resume": "--resume {session}",
+      "history": {"file": "~/.claude/history.jsonl", "time": "timestamp"}
+    },
+    {
+      "id": "codex",
+      "name": "Codex",
+      "program": "codex",
+      "speaks": "codex",
+      "command": "codex app-server",
+      "history": {"file": "~/.codex/history.jsonl", "time": "ts"}
+    },
+    {
+      "id": "gemini",
+      "name": "Gemini",
+      "program": "gemini",
+      "speaks": "acp",
+      "command": "gemini --include-directories {plugins} --experimental-acp"
+    },
+    {
+      "id": "opencode",
+      "name": "OpenCode",
+      "program": "opencode",
+      "speaks": "acp",
+      "command": "opencode acp"
+    }
+  ]
+}

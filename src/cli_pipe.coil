@@ -1,0 +1,189 @@
+;;; `lith pipe`: standard input, sent to an extension as it arrives.
+(module lith.cli-pipe)
+(import "lith.native" :use *)
+(import "lith.util" :as u)
+(import "lith.storage" :as store)
+(import "lith.cli-client" :as client)
+(import "lith.session.transport" :as transport)
+(import "coil.primitive" :as p)
+(import "coil.alloc" :as alloc)
+(import "coil.arraylist" :use *)
+(import "coil.slice" :use *)
+(import "coil.cc" :as cc)
+(import "coil.os" :as os)
+(import "coil.math" :use [min max])
+
+(extern read :cc (cc/C) [i32 (ptr i8) u64] (-> i64))
+(extern isatty :cc (cc/C) [i32] (-> i32))
+(extern usleep :cc (cc/C) [u32] (-> i32))
+(extern signal :cc (cc/C) [i32 (ptr i8)] (-> (ptr i8)))
+
+;;; The most text in one request. JSON escapes can make it six times longer, which still
+;;; fits in the control socket's 1 MiB.
+(const BATCH 131072)
+
+;;; A slow source is sent this often, rather than once for each line it writes.
+(const INTERVAL 0.1)
+
+;;; How long one request may wait for its turn in the extension's queue.
+(const REPLY-SECONDS 60.0)
+
+;;; How long to keep trying while Lith reloads its extensions or the queue is full.
+(const RETRY-SECONDS 30.0)
+
+(defn say! [(message (ptr i8))] (-> void)
+  (transport/write-all! (: 2 i32) message (p/cast i64 (strlen message)))
+  (do))
+
+;;; Errors thrown by an extension arrive as JavaScript words them, "Error: " first.
+(defn complain! [(message (ptr i8))] (-> void)
+  (let [bytes (utf8 message)
+        thrown (!= (msg i8 message (sel c"hasPrefix:") [(ptr i8)] (ns c"Error: ")) (: 0 i8))]
+    (say! c"lith pipe: ")
+    (say! (if thrown (index bytes 7) bytes))
+    (say! c"\n")))
+
+(defn interrupted-cell [] (-> (ptr i32)) (p/alloc-static i32))
+
+;;; The first ⌃C ends the input, so the extension hears that the stream is over. The next
+;;; one stops this process.
+(defn interrupt [(number i32)] (-> void)
+  (set! (interrupted-cell) (: 1 i32))
+  (signal number (p/cast (ptr i8) 0))
+  (do))
+
+;;; How much of BYTES to send now: whole lines, at most LIMIT bytes of them. A line longer
+;;; than that is split between characters. The last text, when ALL of it is here, may end
+;;; without a line break. 0 means wait for more.
+(defn cut [(bytes (slice u8)) (limit i64) (all bool)] (-> i64)
+  (if (and all (<= (len bytes) limit))
+      (len bytes)
+      (let [(mut line-end) 0
+            (mut split) (min (len bytes) limit)]
+        (for [i 0 (load split)]
+          (when (= (get bytes i) (: 10 u8)) (set! line-end (+ i 1))))
+        (cond (> (load line-end) 0) (load line-end)
+              (<= (len bytes) limit) 0
+              :else
+                (do
+                  (while (and (> (load split) 1)
+                              (= (& (get bytes (load split)) (: 192 u8)) (: 128 u8)))
+                    (set! split (- (load split) 1)))
+                  (load split))))))
+
+;;; Read what standard input has into BUFFER, waiting up to MILLISECONDS for it. False at
+;;; the end of the input.
+(defn fill! [(buffer (ptr (ArrayList u8))) (milliseconds i32)] (-> bool)
+  (if (<= (transport/session-readable (: 0 i32) milliseconds) (: 0 i32))
+      true
+      (let [chunk (p/alloc-static (array i8 65536))
+            n (read (: 0 i32) (p/cast (ptr i8) chunk) (: 65536 u64))]
+        (cond (> n 0) (do (extend! buffer (p/cast (ptr u8) chunk) n) true)
+              (= n 0) false
+              :else (= (os/errno) transport/EINTR)))))
+
+;;; Send REQUEST and return Lith's reply, or nil after saying why there is none.
+(defn deliver! [(request (ptr i8))] (-> (ptr i8))
+  (let [deadline (+ (CACurrentMediaTime) RETRY-SECONDS)
+        (mut reply) (nil)
+        (mut trying) true]
+    (while (load trying)
+      (let [fd (client/connect)]
+        (if (< fd (: 0 i32))
+            (do (complain! (ns c"Lith is not running or its control socket is unavailable."))
+                (set! trying false))
+            (let [answer (u/parse (client/exchange! fd request REPLY-SECONDS))]
+              (cond (not (store/kind? answer c"NSDictionary"))
+                      (do (complain! (ns c"Lith did not return a complete response."))
+                          (set! trying false))
+                    (store/flag? answer c"ok")
+                      (do (set! reply answer) (set! trying false))
+                    (and (store/flag? answer c"retry") (< (CACurrentMediaTime) deadline))
+                      (do (usleep (: 200000 u32)) (do))
+                    :else
+                      (do (complain! (u/text (store/get answer c"error")))
+                          (set! trying false)))))))
+    (load reply)))
+
+(defn drop-front! [(buffer (ptr (ArrayList u8))) (n i64)] (-> void)
+  (let [bytes (slice (load buffer))
+        rest (- (len bytes) n)]
+    (for [i 0 rest] (set! (index (data bytes) i) (get bytes (+ i n))))
+    (while (> (len (load buffer)) rest) (pop! [u8] buffer) (do))))
+
+;;; Send standard input to EXTENSION in PROJECT, or in the current project if it is nil.
+;;; The whole stream goes to the project it started in.
+(defn stream! [(extension (ptr i8)) (args (ptr i8)) (project (ptr i8))] (-> i64)
+  (let [request (store/dictionary)
+        (mut buffer) (ArrayList::new [u8] (alloc/malloc-allocator))
+        (mut open) true
+        (mut finished) false
+        (mut failed) false
+        (mut sequence) 0
+        (mut sent-at) 0.0]
+    (store/put! request c"op" (ns c"pipe"))
+    (store/put! request c"extension" extension)
+    (store/put! request c"args" args)
+    (store/put! request c"stream"
+                (msg (ptr i8) (msg (ptr i8) (class c"NSUUID") (sel c"UUID") []) (sel c"UUIDString") []))
+    (when (!= (p/cast i64 project) 0) (store/put! request c"project" project) (do))
+    (signal (: 2 i32) (p/cast (ptr i8) (p/cast (fnptr (cc/C) [i32] void) (fnptr-of interrupt))))
+    (signal (: 15 i32) (p/cast (ptr i8) (p/cast (fnptr (cc/C) [i32] void) (fnptr-of interrupt))))
+    (when (!= (isatty (: 0 i32)) (: 0 i32))
+      (say! c"Reading from the terminal. Press ⌃D to finish.\n"))
+    (while (not (or (load finished) (load failed)))
+      (let [pool (new c"NSAutoreleasePool")
+            (mut waiting) (> (load sequence) 0)]
+        ;; The first request carries no text: it opens the stream and checks the arguments
+        ;; before there is anything to lose.
+        (while (and (load waiting) (load open) (<= (len (load buffer)) BATCH))
+          (let [due (- (+ (load sent-at) INTERVAL) (CACurrentMediaTime))
+                ready (> (cut (slice (load buffer)) BATCH false) 0)]
+            (cond (!= (load (interrupted-cell)) (: 0 i32)) (set! open false)
+                  (and ready (<= due 0.0)) (set! waiting false)
+                  :else
+                    (set! open (fill! (mut buffer)
+                                      (if ready (p/cast i32 (+ 1.0 (* 1000.0 due))) (: 200 i32)))))))
+        (let [n (if (= (load sequence) 0) 0 (cut (slice (load buffer)) BATCH (not (load open))))
+              end (and (not (load open)) (= n (len (load buffer))))
+              text (msg (ptr i8) (msg (ptr i8) (class c"NSString") (sel c"alloc") [])
+                        (sel c"initWithBytes:length:encoding:") [(ptr u8) u64 u64]
+                        (data (slice (load buffer))) (p/cast u64 n) 4)]
+          (if (= (p/cast i64 text) 0)
+              (do (complain! (ns c"The input is not UTF-8 text.")) (set! failed true))
+              (do
+                (store/put! request c"text" text)
+                (store/put! request c"sequence" (store/number (p/cast f64 (load sequence))))
+                (store/put! request c"end" (store/flag end))
+                (let [reply (deliver! request)]
+                  (if (= (p/cast i64 reply) 0)
+                      (set! failed true)
+                      (do
+                        (store/put! request c"project" (store/get reply c"project"))
+                        (when end
+                          (let [encoded (u/json reply)]
+                            (printf c"%s\n" (utf8 encoded)) (release encoded) (do)))
+                        (drop-front! (mut buffer) n)
+                        (set! sequence (+ (load sequence) 1))
+                        (set! sent-at (CACurrentMediaTime))
+                        (set! finished end))))
+                (release text))))
+        (release pool)))
+    (ArrayList::free! (mut buffer))
+    (if (load failed) 1 0)))
+
+(defn usage! [] (-> i64)
+  (say!
+    c"Usage: COMMAND | lith pipe [--project NAME|ID] EXTENSION [ARGUMENTS...]\nSends standard input to an extension as it arrives. ARGUMENTS are the extension's own.\n")
+  2)
+
+;;; `lith pipe`, with ARGS the process's whole argument list.
+(defn run! [(args (ptr i8))] (-> i64)
+  (let [named (u/equal? (store/at args 2) (ns c"--project"))
+        first (if named 4 2)
+        rest (store/array)]
+    (if (<= (store/count args) first)
+        (usage!)
+        (do
+          (for [i (+ first 1) (store/count args)] (store/add! rest (store/at args i)))
+          (stream! (store/at args first) rest (if named (store/at args 3) (nil)))))))

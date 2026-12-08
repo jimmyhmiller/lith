@@ -1,0 +1,296 @@
+(module lith.ghostty)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+
+;;; Audited subset of vendor/ghostty.h. Compile-time assertions below check this boundary.
+(defstruct SurfaceConfig
+  [(platform-tag i32)
+   (view (ptr i8))
+   (userdata (ptr i8))
+   (scale f64)
+   (font-size f32)
+   (cwd (ptr i8))
+   (command (ptr i8))
+   (env (ptr i8))
+   (env-count u64)
+   (input (ptr i8))
+   (wait bool)
+   (context i32)])
+
+(defstruct Key
+  [(action i32)
+   (mods i32)
+   (consumed i32)
+   (keycode u32)
+   (text (ptr i8))
+   (unshifted u32)
+   (composing bool)])
+
+(defstruct Target [(tag i32) (surface (ptr i8))])
+
+(defstruct Action [(tag i32) (data (array u64 3))])
+
+(defstruct Runtime
+  [(userdata (ptr i8))
+   (selection bool)
+   (wakeup (ptr i8))
+   (action (ptr i8))
+   (read (ptr i8))
+   (confirm (ptr i8))
+   (write (ptr i8))
+   (close (ptr i8))])
+
+(static-assert (= (p/sizeof SurfaceConfig) 88)
+               "Ghostty surface config ABI size")
+
+(static-assert (= (p/alignof SurfaceConfig) 8)
+               "Ghostty surface config ABI alignment")
+
+(static-assert (= (p/offsetof SurfaceConfig platform-tag) 0)
+               "Ghostty platform tag offset")
+
+(static-assert (= (p/offsetof SurfaceConfig view) 8)
+               "Ghostty platform payload offset")
+
+(static-assert (= (p/offsetof SurfaceConfig userdata) 16)
+               "Ghostty userdata offset")
+
+(static-assert (= (p/offsetof SurfaceConfig scale) 24) "Ghostty scale offset")
+
+(static-assert (= (p/offsetof SurfaceConfig cwd) 40) "Ghostty cwd offset")
+
+(static-assert (= (p/offsetof SurfaceConfig context) 84)
+               "Ghostty context offset")
+
+(static-assert (= (p/sizeof Key) 32) "Ghostty key ABI size")
+
+(static-assert (= (p/offsetof Key text) 16) "Ghostty key text offset")
+
+(static-assert (= (p/offsetof Key composing) 28) "Ghostty key composing offset")
+
+(static-assert (= (p/sizeof Runtime) 64) "Ghostty runtime ABI size")
+
+(static-assert (= (p/offsetof Runtime wakeup) 16)
+               "Ghostty wakeup callback offset")
+
+(static-assert (= (p/sizeof Target) 16) "Ghostty target ABI size")
+
+(static-assert (= (p/sizeof Action) 32) "Ghostty action ABI size")
+
+(static-assert (= (p/alignof Action) 8) "Ghostty action ABI alignment")
+
+(defstruct ClipboardContent [(mime (ptr i8)) (data (ptr i8)) (len u64)])
+
+(defstruct ClipboardComplete
+  [(contents (ptr ClipboardContent))
+   (count u64)
+   (available (ptr (ptr i8)))
+   (available-count u64)
+   (confirmed bool)
+   (remember bool)])
+
+(defstruct ClipboardConfirm
+  [(contents (ptr ClipboardContent))
+   (count u64)
+   (available (ptr (ptr i8)))
+   (available-count u64)
+   (name (ptr i8))
+   (can-remember bool)])
+
+(static-assert (= (p/sizeof ClipboardContent) 24)
+               "Ghostty clipboard content ABI size")
+
+(static-assert (= (p/sizeof ClipboardComplete) 40)
+               "Ghostty clipboard completion ABI size")
+
+(static-assert (= (p/offsetof ClipboardComplete confirmed) 32)
+               "Ghostty clipboard completion confirmed offset")
+
+(static-assert (= (p/sizeof ClipboardConfirm) 48)
+               "Ghostty clipboard confirmation ABI size")
+
+;;; ghostty_target_tag_e, ghostty_action_tag_e
+(const TARGET-SURFACE (: 1 i32))
+
+(const ACTION-DESKTOP-NOTIFICATION (: 32 i32))
+
+(const ACTION-PWD (: 37 i32))
+
+(const ACTION-RING-BELL (: 52 i32))
+
+;;; ghostty_clipboard_e
+(const CLIPBOARD-STANDARD (: 0 i32))
+
+;;; ghostty_clipboard_read_result_e
+(const CLIPBOARD-READ-STARTED (: 0 i32))
+
+(const CLIPBOARD-READ-UNAVAILABLE (: 1 i32))
+
+(const CLIPBOARD-READ-UNSUPPORTED (: 2 i32))
+
+;;; ghostty_clipboard_request_e
+(const CLIPBOARD-REQUEST-PASTE (: 0 i32))
+
+(extern ghostty_init :cc (cc/C) [u64 (ptr (ptr i8))] (-> i32))
+
+(extern ghostty_config_new :cc (cc/C) [] (-> (ptr i8)))
+
+(extern ghostty_config_free :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern ghostty_config_load_file :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+
+(extern ghostty_config_finalize :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern ghostty_app_new :cc (cc/C) [(ptr Runtime) (ptr i8)] (-> (ptr i8)))
+
+(extern ghostty_app_free :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern ghostty_app_tick :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern ghostty_app_set_focus :cc (cc/C) [(ptr i8) bool] (-> void))
+
+(extern ghostty_surface_config_new :cc (cc/C) [] (-> SurfaceConfig))
+
+(extern ghostty_surface_new
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr SurfaceConfig)]
+        (-> (ptr i8)))
+
+(extern ghostty_surface_free :cc (cc/C) [(ptr i8)] (-> void))
+
+(extern ghostty_surface_set_size :cc (cc/C) [(ptr i8) u32 u32] (-> void))
+
+(extern ghostty_surface_set_content_scale
+        :cc
+        (cc/C)
+        [(ptr i8) f64 f64]
+        (-> void))
+
+(extern ghostty_surface_set_focus :cc (cc/C) [(ptr i8) bool] (-> void))
+
+(extern ghostty_surface_set_occlusion :cc (cc/C) [(ptr i8) bool] (-> void))
+
+(extern ghostty_surface_key :cc (cc/C) [(ptr i8) Key] (-> bool))
+
+(extern ghostty_surface_text :cc (cc/C) [(ptr i8) (ptr i8) u64] (-> void))
+
+(extern ghostty_surface_revisable :cc (cc/C) [(ptr i8)] (-> bool))
+
+(extern ghostty_surface_preedit :cc (cc/C) [(ptr i8) (ptr i8) u64] (-> void))
+
+(extern ghostty_surface_mouse_pos :cc (cc/C) [(ptr i8) f64 f64 i32] (-> void))
+
+(extern ghostty_surface_mouse_button
+        :cc
+        (cc/C)
+        [(ptr i8) i32 i32 i32]
+        (-> bool))
+
+(extern ghostty_surface_mouse_scroll
+        :cc
+        (cc/C)
+        [(ptr i8) f64 f64 i32]
+        (-> void))
+
+(extern ghostty_surface_ime_point
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr f64) (ptr f64) (ptr f64) (ptr f64)]
+        (-> void))
+
+(extern ghostty_surface_binding_action
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8) u64]
+        (-> bool))
+
+(extern ghostty_surface_complete_clipboard_request
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr ClipboardComplete) (ptr i8)]
+        (-> void))
+
+(extern ghostty_surface_deny_clipboard_request
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr i8)]
+        (-> void))
+
+(extern ghostty_surface_process_exited :cc (cc/C) [(ptr i8)] (-> bool))
+
+(extern ghostty_surface_userdata :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(extern ghostty_surface_new_session
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr SurfaceConfig) i32 u32 u32]
+        (-> (ptr i8)))
+
+;;; An image on a surface, in the view's points from its top left. The transmission
+;;; tells this image from a later one sent under the same ID.
+(defstruct ImageBox
+  [(id u32)
+   (transmission u64)
+   (x f64)
+   (y f64)
+   (w f64)
+   (h f64)])
+
+;;; An image's displayed pixels as straight RGBA.
+(defstruct ImagePixels [(w u32) (h u32) (data (ptr i8)) (len u64)])
+
+(static-assert (= (p/sizeof ImageBox) 48) "Ghostty image box ABI size")
+
+(static-assert (= (p/offsetof ImageBox transmission) 8)
+               "Ghostty image box transmission offset")
+
+(static-assert (= (p/sizeof ImagePixels) 24) "Ghostty image pixels ABI size")
+
+(extern ghostty_surface_image_at_mouse
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr ImageBox)]
+        (-> bool))
+
+(extern ghostty_surface_image_box
+        :cc
+        (cc/C)
+        [(ptr i8) u32 (ptr ImageBox)]
+        (-> bool))
+
+(extern ghostty_surface_image_pixels
+        :cc
+        (cc/C)
+        [(ptr i8) u32 u64 (ptr ImagePixels)]
+        (-> bool))
+
+(extern ghostty_surface_image_pixels_free
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr ImagePixels)]
+        (-> void))
+
+(defstruct TextPoint [(tag i32) (coord i32) (x u32) (y u32)])
+
+(defstruct TextSelection [(top TextPoint) (bottom TextPoint) (rectangle bool)])
+
+(defstruct Text
+  [(x f64) (y f64) (offset u32) (length u32) (text (ptr i8)) (size u64)])
+
+(extern ghostty_surface_read_text
+        :cc
+        (cc/C)
+        [(ptr i8) TextSelection (ptr Text)]
+        (-> bool))
+
+(extern ghostty_surface_free_text :cc (cc/C) [(ptr i8) (ptr Text)] (-> void))
+
+(extern ghostty_surface_text_around_image
+        :cc
+        (cc/C)
+        [(ptr i8) (ptr ImageBox) u32 u32 (ptr Text)]
+        (-> bool))
+
+(extern ghostty_app_update_config :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))
+(extern ghostty_surface_update_config :cc (cc/C) [(ptr i8) (ptr i8)] (-> void))

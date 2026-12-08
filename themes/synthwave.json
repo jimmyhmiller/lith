@@ -1,0 +1,67 @@
+{
+  "id": "Synthwave",
+  "appearance": "dark",
+  "fontSize": 13,
+  "colors": {
+    "canvas": "#12081F",
+    "sidebar": "#1A0B2E",
+    "surface": "#1F0F36",
+    "text": "#F8E8FF",
+    "muted": "#B48CDB",
+    "accent": "#FF2BD6",
+    "border": "#FF2BD666",
+    "toolbar": "#1A0B2E",
+    "paneHeader": "#2A1147",
+    "paneHeaderActive": "#45156E",
+    "selection": "#FF2BD640",
+    "groupOutline": "#00F0FF",
+    "groupFill": "#00F0FF14",
+    "canvasShadow": "#FF2BD6",
+    "terminalBackground": "#140A24",
+    "terminalForeground": "#F8E8FF",
+    "terminalCursor": "#00F0FF",
+    "terminalSelection": "#4A1F6E"
+  },
+  "terminalPalette": [
+    "#241238",
+    "#FF3E7F",
+    "#3EFFB0",
+    "#FFD23F",
+    "#4D7CFF",
+    "#FF2BD6",
+    "#00F0FF",
+    "#F8E8FF",
+    "#6B4C8F",
+    "#FF7AA8",
+    "#7AFFCC",
+    "#FFE27A",
+    "#8AA8FF",
+    "#FF7AE8",
+    "#7AF8FF",
+    "#FFFFFF"
+  ],
+  "metrics": {
+    "paneCornerRadius": 18,
+    "paneBorderWidth": 2,
+    "paneHeaderHeight": 38,
+    "sidebarRowHeight": 30,
+    "sidebarSelectionRadius": 10,
+    "groupOutlineRadius": 26,
+    "groupOutlineWidth": 2,
+    "groupBadgeRadius": 10
+  },
+  "fonts": {
+    "ui": {
+      "family": "Avenir Next",
+      "size": 13
+    },
+    "terminal": {
+      "family": "Monaco"
+    }
+  },
+  "terminal": {
+    "cursorStyle": "bar",
+    "paddingX": 14,
+    "paddingY": 10
+  }
+}

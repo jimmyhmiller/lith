@@ -1,0 +1,9 @@
+{% extends 'base.html' %}
+{% block content %}
+  <h1>Rock families</h1>
+  <ul>
+    {% for family in families %}
+      <li>{{ family }}</li>
+    {% endfor %}
+  </ul>
+{% endblock %}

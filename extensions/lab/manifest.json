@@ -1,0 +1,1 @@
+{"id":"lith.lab","name":"Workspace Labs","version":"1.0.0","apiVersion":1,"entry":"index.js","capabilities":["panels","tasks.run","workspace.read","workspace.write"]}

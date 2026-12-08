@@ -1,0 +1,168 @@
+(module lith.theme-test)
+(import "lith.native" :use *)
+(import "lith.theme" :as theme)
+(import "lith.runtime" :as runtime)
+(import "lith.util" :as u)
+(import "lith.storage" :as store)
+(import "coil.primitive" :as p)
+
+;;; Each deftest runs in its own process, so each starts with no theme loaded.
+
+(defn native-dark [] (-> (ptr i8))
+  (u/parse (runtime/read-text (ns c"themes/native-dark.json"))))
+
+(defn says? [(text (ptr i8))] (-> bool)
+  (and (!= (p/cast i64 (theme/error)) 0)
+       (!= (msg i8 (theme/error) (sel c"containsString:") [(ptr i8)] (ns text)) (: 0 i8))))
+
+;;; A fresh directory to write theme files into.
+(defn scratch [] (-> (ptr i8))
+  (let [dir (msg (ptr i8) (msg (ptr i8) (msg (ptr i8) (runtime/files) (sel c"temporaryDirectory") []) (sel c"path") [])
+                 (sel c"stringByAppendingPathComponent:") [(ptr i8)]
+                 (msg (ptr i8) (msg (ptr i8) (class c"NSUUID") (sel c"UUID") []) (sel c"UUIDString") []))]
+    (runtime/make-dir! dir)
+    dir))
+(defn write! [(dir (ptr i8)) (name (ptr i8)) (text (ptr i8))] (-> (ptr i8))
+  (let [path (runtime/join dir name)]
+    (msg i8 text (sel c"writeToFile:atomically:encoding:error:") [(ptr i8) i8 u64 (ptr i8)] path (: 1 i8) 4 (nil))
+    path))
+
+(defn near? [(a f64) (b f64)] (-> bool) (and (< (- a b) 0.002) (> (- a b) -0.002)))
+(defn alpha [(c (ptr i8))] (-> f64) (msg f64 c (sel c"alphaComponent") []))
+
+(deftest every-bundled-theme-is-valid
+  (let [pool (new c"NSAutoreleasePool")
+        files (msg (ptr i8) (runtime/files) (sel c"contentsOfDirectoryAtPath:error:") [(ptr i8) (ptr i8)] (ns c"themes") (nil))]
+    (assert (>= (store/count files) 14))
+    (for [i 0 (store/count files)]
+      (let [path (msg (ptr i8) (ns c"themes") (sel c"stringByAppendingPathComponent:") [(ptr i8)] (store/at files i))
+            ok (theme/load! path)]
+        (when (not ok) (printf c"%s: %s\n" (utf8 path) (utf8 (u/text (theme/error)))))
+        (assert ok)))
+    ;; The catalog offers each one, and marks the theme loaded last as current.
+    (let [catalog (theme/catalog (ns c"themes")) (mut current) 0]
+      (assert (= (store/count catalog) (store/count files)))
+      (for [i 0 (store/count catalog)]
+        (when (store/flag? (store/at catalog i) c"current") (set! current (+ (load current) 1))))
+      (assert (= (load current) 1))
+      (assert (= (p/cast i64 (theme/error)) 0)))
+    (release pool)))
+
+(deftest colors-may-carry-alpha-but-terminal-colors-may-not
+  (let [pool (new c"NSAutoreleasePool") d (native-dark) colors (store/get d c"colors")]
+    (assert (theme/valid-color? (ns c"#11223380")))
+    (assert (not (theme/valid-color? (ns c"#1122338"))))
+    (assert (not (theme/opaque-color? (ns c"#11223380"))))
+    (store/put! colors c"selection" (ns c"#414B6080"))
+    (assert (theme/valid? d))
+    (store/put! colors c"terminalBackground" (ns c"#11171b80"))
+    (assert (not (theme/valid? d)))
+    (assert (says? c"colors.terminalBackground must be #RRGGBB"))
+    (store/put! colors c"terminalBackground" (ns c"#11171b"))
+    (store/put! colors c"syntaxKeyword" (ns c"blue"))
+    (assert (not (theme/valid? d)))
+    (assert (says? c"colors.syntaxKeyword"))
+    (msg i64 colors (sel c"removeObjectForKey:") [(ptr i8)] (ns c"syntaxKeyword"))
+    (msg i64 colors (sel c"removeObjectForKey:") [(ptr i8)] (ns c"accent"))
+    (assert (not (theme/valid? d)))
+    (assert (says? c"colors.accent is required"))
+    (release pool)))
+
+(deftest unknown-keys-are-rejected-by-name
+  (let [pool (new c"NSAutoreleasePool") d (native-dark)]
+    (store/put! d c"$schema" (ns c"https://example.com/lith-theme.json"))
+    (assert (theme/valid? d))
+    (store/put! d c"metric" (store/dictionary))
+    (assert (not (theme/valid? d)))
+    (assert (says? c"Unknown key \"metric\""))
+    (release pool)))
+
+(deftest metrics-are-validated-and-default
+  (let [pool (new c"NSAutoreleasePool")
+        dir (scratch)
+        path (write! dir c"t.json" (runtime/read-text (ns c"themes/native-dark.json")))]
+    (assert (theme/load! path))
+    (assert (= (theme/metric c"sidebarWidth") 220.0))
+    (assert (= (theme/metric c"paneHeaderHeight") 36.0))
+    (let [d (native-dark) metrics (store/dictionary)]
+      (store/put! d c"metrics" metrics)
+      (store/put! metrics c"sidebarWidth" (store/number 260.0))
+      (assert (theme/valid? d))
+      (store/put! metrics c"sidebarWidth" (store/number 40.0))
+      (assert (not (theme/valid? d)))
+      (assert (says? c"metrics.sidebarWidth must be a number from 160 to 420"))
+      (msg i64 metrics (sel c"removeObjectForKey:") [(ptr i8)] (ns c"sidebarWidth"))
+      (store/put! metrics c"paneCornerRaduis" (store/number 4.0))
+      (assert (not (theme/valid? d)))
+      (assert (says? c"Unknown metric \"paneCornerRaduis\"")))
+    (release pool)))
+
+(deftest fonts-and-terminal-options-are-validated
+  (let [pool (new c"NSAutoreleasePool") d (native-dark) fonts (store/dictionary)
+        ui (store/dictionary) terminal-font (store/dictionary) terminal (store/dictionary)]
+    (store/put! d c"fonts" fonts) (store/put! fonts c"ui" ui) (store/put! fonts c"terminal" terminal-font)
+    (store/put! ui c"family" (ns c"Menlo"))
+    (store/put! ui c"size" (store/number 14.0))
+    ;; Ghostty bundles JetBrains Mono, so terminals may use it uninstalled.
+    (store/put! terminal-font c"family" (ns c"JetBrains Mono"))
+    (assert (theme/valid? d))
+    (store/put! ui c"family" (ns c"No Such Family Anywhere"))
+    (assert (not (theme/valid? d)))
+    (assert (says? c"\"No Such Family Anywhere\" is not installed"))
+    (store/put! ui c"family" (ns c"Menlo"))
+    (store/put! ui c"size" (store/number 30.0))
+    (assert (not (theme/valid? d)))
+    (assert (says? c"fonts.ui.size"))
+    (store/put! ui c"size" (store/number 13.0))
+    (store/put! d c"terminal" terminal)
+    (store/put! terminal c"cursorStyle" (ns c"bar"))
+    (store/put! terminal c"paddingX" (store/number 8.0))
+    (assert (theme/valid? d))
+    (store/put! terminal c"cursorStyle" (ns c"beam"))
+    (assert (not (theme/valid? d)))
+    (assert (says? c"terminal.cursorStyle"))
+    (release pool)))
+
+(deftest a-theme-extends-its-base-key-by-key
+  (let [pool (new c"NSAutoreleasePool")
+        dir (scratch)]
+    (write! dir c"base.json" (runtime/read-text (ns c"themes/native-dark.json")))
+    (let [child (write! dir c"child.json"
+                        (ns c"{\"extends\":\"base\",\"id\":\"Child\",\"colors\":{\"accent\":\"#FF000080\"},\"metrics\":{\"sidebarWidth\":260},\"fonts\":{\"terminal\":{\"family\":\"Menlo\"}},\"terminal\":{\"cursorStyle\":\"bar\",\"paddingX\":8}}"))]
+      (when (not (theme/load! child)) (printf c"%s\n" (utf8 (u/text (theme/error)))))
+      (assert (theme/load! child))
+      (assert (u/equal? (store/get (theme/current) c"id") (ns c"Child")))
+      (assert (= (store/count (theme/sources)) 2))
+      (assert (= (p/cast i64 (store/get (theme/current) c"extends")) 0))
+      ;; Overridden, with alpha; inherited from the base; metric from the child.
+      (assert (near? (alpha (theme/color-of c"accent")) 0.502))
+      (assert (u/equal? (store/get (store/get (theme/current) c"colors") c"text") (ns c"#ECECEE")))
+      (assert (= (theme/metric c"sidebarWidth") 260.0))
+      (let [config (theme/terminal-config)]
+        (assert (!= (msg i8 config (sel c"containsString:") [(ptr i8)] (ns c"font-family = Menlo")) (: 0 i8)))
+        (assert (!= (msg i8 config (sel c"containsString:") [(ptr i8)] (ns c"cursor-style = bar")) (: 0 i8)))
+        (assert (!= (msg i8 config (sel c"containsString:") [(ptr i8)] (ns c"window-padding-x = 8")) (: 0 i8)))))
+    (release pool)))
+
+(deftest a-bare-name-extends-a-bundled-theme
+  (let [pool (new c"NSAutoreleasePool") dir (scratch)]
+    (runtime/remember-launch-directory!)
+    (let [child (write! dir c"mine.json" (ns c"{\"extends\":\"native-light\",\"id\":\"Mine\"}"))]
+      (assert (theme/load! child))
+      (assert (u/equal? (store/get (theme/current) c"appearance") (ns c"light"))))
+    (release pool)))
+
+(deftest broken-extends-chains-say-why
+  (let [pool (new c"NSAutoreleasePool") dir (scratch)]
+    (let [a (write! dir c"a.json" (ns c"{\"extends\":\"b\",\"id\":\"A\"}"))]
+      (write! dir c"b.json" (ns c"{\"extends\":\"a\",\"id\":\"B\"}"))
+      (assert (not (theme/load! a)))
+      (assert (says? c"more than 8")))
+    (let [lost (write! dir c"lost.json" (ns c"{\"extends\":\"./nowhere\",\"id\":\"Lost\"}"))]
+      (assert (not (theme/load! lost)))
+      (assert (says? c"Cannot find the theme \"./nowhere\"")))
+    (let [bad (write! dir c"bad.json" (ns c"{\"extends\":\"base-missing-colors\",\"id\":\"Bad\"}"))]
+      (write! dir c"base-missing-colors.json" (ns c"{\"id\":\"Base\",\"appearance\":\"dark\",\"fontSize\":13}"))
+      (assert (not (theme/load! bad)))
+      (assert (says? c"\"colors\" is required")))
+    (release pool)))

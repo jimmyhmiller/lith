@@ -1,0 +1,66 @@
+{
+  "id": "Moss",
+  "appearance": "dark",
+  "fontSize": 13,
+  "colors": {
+    "canvas": "#141A14",
+    "sidebar": "#1A221A",
+    "surface": "#1E281E",
+    "text": "#E3EAD8",
+    "muted": "#8FA382",
+    "accent": "#C3D96B",
+    "border": "#2F3D2C",
+    "toolbar": "#1A221A",
+    "paneHeader": "#233023",
+    "paneHeaderActive": "#2E3F2D",
+    "selection": "#C3D96B2E",
+    "groupOutline": "#C3D96B",
+    "groupFill": "#C3D96B0F",
+    "canvasShadow": "#000000",
+    "terminalBackground": "#121812",
+    "terminalForeground": "#E3EAD8",
+    "terminalCursor": "#C3D96B",
+    "terminalSelection": "#344530"
+  },
+  "terminalPalette": [
+    "#1E281E",
+    "#D9775B",
+    "#9CC46B",
+    "#D9B95B",
+    "#7BA3B8",
+    "#B88AB0",
+    "#7BBFA0",
+    "#E3EAD8",
+    "#4E5E48",
+    "#E89478",
+    "#B5D98A",
+    "#EBCF7A",
+    "#96BDD1",
+    "#CFA6C7",
+    "#96D6B8",
+    "#F4F8EE"
+  ],
+  "metrics": {
+    "paneCornerRadius": 12,
+    "paneBorderWidth": 1,
+    "paneHeaderHeight": 36,
+    "sidebarWidth": 240,
+    "sidebarRowHeight": 30,
+    "sidebarSelectionRadius": 8,
+    "groupOutlineRadius": 18
+  },
+  "fonts": {
+    "ui": {
+      "family": "Gill Sans",
+      "size": 14
+    },
+    "terminal": {
+      "family": "PT Mono"
+    }
+  },
+  "terminal": {
+    "cursorStyle": "underline",
+    "paddingX": 14,
+    "paddingY": 12
+  }
+}

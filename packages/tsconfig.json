@@ -1,0 +1,1 @@
+{"extends":"../extensions/tsconfig.json","include":["**/*.ts","../sdk/src/**/*.ts"]}

@@ -1,0 +1,150 @@
+(module lith.extension-tasks)
+(import "lith.native" :use *)
+(import "lith.storage" :as store)
+(import "lith.util" :as u)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(extern fcntl :cc (cc/C) [i32 i32 ...] (-> i32))
+(extern read :cc (cc/C) [i32 (ptr i8) u64] (-> i64))
+(extern write :cc (cc/C) [i32 (ptr i8) u64] (-> i64))
+(extern poll :cc (cc/C) [(ptr i8) u32 i32] (-> i32))
+(extern kill :cc (cc/C) [i32 i32] (-> i32))
+(extern getpgid :cc (cc/C) [i32] (-> i32))
+(defstruct PollDescriptor [(fd i32) (events i16) (returned i16)])
+
+;;; The worker owns the only write end of this supervisor's stdin. Its death
+;;; (including SIGKILL) or cancellation closes the pipe and wakes poll.
+(defn supervise [(args (ptr i8))] (-> i64)
+  (let [task (new c"NSTask") argv (store/array)
+        streaming (u/equal? (store/at args 2) (ns c"--input"))
+        exe-index (if streaming 3 2)
+        null (msg (ptr i8) (class c"NSFileHandle") (sel c"fileHandleWithNullDevice") [])
+        descriptor (p/alloc-static PollDescriptor) input (msg (ptr i8) (class c"NSPipe") (sel c"pipe") [])
+        buffer (p/alloc-static (array i8 4096))]
+    (for [i (+ exe-index 1) (store/count args)] (store/add! argv (store/at args i)))
+    (msg i64 task (sel c"setLaunchPath:") [(ptr i8)] (store/at args exe-index))
+    (msg i64 task (sel c"setArguments:") [(ptr i8)] argv)
+    (msg i64 task (sel c"setStandardInput:") [(ptr i8)] (if streaming input null))
+    ;; stdout belongs to the task after the one-byte launch acknowledgement.
+    ;; Use a separate output descriptor so early child output cannot race it.
+    (msg i64 task (sel c"setStandardOutput:") [(ptr i8)] (msg (ptr i8) (class c"NSFileHandle") (sel c"fileHandleWithStandardError") []))
+    (msg i64 task (sel c"setStandardError:") [(ptr i8)] (msg (ptr i8) (class c"NSFileHandle") (sel c"fileHandleWithStandardError") []))
+    (if (= (msg i8 task (sel c"launchAndReturnError:") [(ptr i8)] (nil)) (: 0 i8)) 127
+      (let [pid (msg i32 task (sel c"processIdentifier") [])]
+        (write 1 c"1" 1)
+        (set! (.fd descriptor) (: 0 i32)) (set! (.events descriptor) (: 1 i16))
+        (while (!= (msg i8 task (sel c"isRunning") []) (: 0 i8))
+          (when (> (poll (p/cast (ptr i8) descriptor) 1 100) (: 0 i32))
+            (let [n (read 0 (p/cast (ptr i8) buffer) 4096)]
+              (if (and streaming (> n 0))
+                (let [fd (msg i32 (msg (ptr i8) input (sel c"fileHandleForWriting") []) (sel c"fileDescriptor") []) (mut sent) 0]
+                  (fcntl fd 73 1)
+                  (fcntl fd 4 (| (fcntl fd 3) (: 4 i32)))
+                  (while (< (load sent) n)
+                    (let [part (write fd (p/index (p/cast (ptr i8) buffer) (load sent)) (p/cast u64 (- n (load sent))))]
+                      (if (> part 0) (set! sent (+ (load sent) part))
+                        (do (kill (if (= (getpgid pid) pid) (- (: 0 i32) pid) pid) 9) (set! sent n))))))
+                (do (kill (if (= (getpgid pid) pid) (- (: 0 i32) pid) pid) 9)
+            (msg i64 task (sel c"waitUntilExit") []) (do))))))
+        (p/cast i64 (msg i32 task (sel c"terminationStatus") []))))))
+
+(defn registry [] (-> (ptr i8))
+  (let [cell (p/alloc-static (ptr i8))]
+    (when (= (p/cast i64 (load cell)) 0) (set! cell (new c"NSMutableDictionary")))
+    (load cell)))
+
+(defn fail! [(reply (ptr i8)) (message (ptr i8))] (-> void)
+  (store/put! reply c"ok" (store/flag false))
+  (store/put! reply c"error" (ns message)) (do))
+
+(defn start! [(request (ptr i8)) (root (ptr i8)) (reply (ptr i8))] (-> void)
+  (let [exe (store/get request c"executable") args (store/get request c"args")
+        (mut valid) (and (store/kind? exe c"NSString") (store/kind? args c"NSArray")
+          (!= (msg i8 exe (sel c"isAbsolutePath") []) (: 0 i8)) (<= (store/count args) 128))]
+    (for [i 0 (store/count args)]
+      (when (not (store/kind? (store/at args i) c"NSString")) (set! valid false)))
+    (cond (not (load valid)) (fail! reply c"Expected an absolute executable path and an array of string arguments")
+          (>= (msg u64 (registry) (sel c"count") []) 32) (fail! reply c"Task limit reached; collect completed task results")
+          :else
+          (let [task (new c"NSTask") null (msg (ptr i8) (class c"NSFileHandle") (sel c"fileHandleWithNullDevice") [])
+                id (msg (ptr i8) (msg (ptr i8) (class c"NSUUID") (sel c"UUID") []) (sel c"UUIDString") [])]
+            (let [input (msg (ptr i8) (class c"NSPipe") (sel c"pipe") [])
+                  output (msg (ptr i8) (class c"NSPipe") (sel c"pipe") [])
+                  ready (msg (ptr i8) (class c"NSPipe") (sel c"pipe") [])
+                  argv (store/array) entry (store/dictionary)
+                  own-args (msg (ptr i8) (msg (ptr i8) (class c"NSProcessInfo") (sel c"processInfo") []) (sel c"arguments") [])
+                  own-exe (msg (ptr i8) (class c"NSURL") (sel c"fileURLWithPath:") [(ptr i8)] (store/at own-args 0))]
+              (store/add! argv (ns c"--supervise-task"))
+              (when (store/flag? request c"streaming") (store/add! argv (ns c"--input")) (do))
+              (store/add! argv exe)
+              (msg i64 argv (sel c"addObjectsFromArray:") [(ptr i8)] args)
+              (msg i64 task (sel c"setExecutableURL:") [(ptr i8)] own-exe)
+              (msg i64 task (sel c"setArguments:") [(ptr i8)] argv)
+              (msg i64 task (sel c"setCurrentDirectoryPath:") [(ptr i8)] root)
+              (msg i64 task (sel c"setStandardInput:") [(ptr i8)] input)
+              (msg i64 task (sel c"setStandardOutput:") [(ptr i8)] ready)
+              (msg i64 task (sel c"setStandardError:") [(ptr i8)] output)
+              (let [ack (p/alloc-static PollDescriptor)
+                    fd (msg i32 (msg (ptr i8) ready (sel c"fileHandleForReading") []) (sel c"fileDescriptor") [])]
+                (set! (.fd ack) fd)
+                (set! (.events ack) (: 1 i16))
+                (if (and (!= (msg i8 task (sel c"launchAndReturnError:") [(ptr i8)] (nil)) (: 0 i8))
+                         (> (poll (p/cast (ptr i8) ack) 1 1000) (: 0 i32))
+                         (= (read fd (p/alloc-static i8) 1) 1))
+                (do (let [handle (msg (ptr i8) output (sel c"fileHandleForReading") [])
+                          fd (msg i32 handle (sel c"fileDescriptor") [])]
+                      (fcntl fd 4 (| (fcntl fd 3) (: 4 i32)))
+                      (store/put! entry c"output" handle))
+                    (store/put! entry c"process" task)
+                    (let [control (msg (ptr i8) input (sel c"fileHandleForWriting") [])
+                          fd (msg i32 control (sel c"fileDescriptor") [])]
+                      (fcntl fd 73 1)
+                      (fcntl fd 4 (| (fcntl fd 3) (: 4 i32)))
+                      (store/put! entry c"control" control))
+                    (store/put! entry c"streaming" (store/flag (store/flag? request c"streaming")))
+                    (store/put! (registry) (utf8 id) entry) (store/put! reply c"value" id) (do))
+                  (do
+                    (msg i64 (msg (ptr i8) input (sel c"fileHandleForWriting") []) (sel c"closeFile") [])
+                    (fail! reply c"Could not launch task")))))
+            (release task)))))
+
+(defn handle [(root (ptr i8)) (caps (ptr i8)) (request (ptr i8))] (-> (ptr i8))
+  (let [reply (store/dictionary) op (store/get request c"op") id (store/get request c"taskId")]
+    (store/put! reply c"id" (store/get request c"id"))
+    (store/put! reply c"op" (ns c"reply"))
+    (store/put! reply c"ok" (store/flag true))
+    (cond (= (msg i8 caps (sel c"containsObject:") [(ptr i8)] (ns c"tasks.run")) (: 0 i8))
+           (fail! reply c"Extension requires tasks.run")
+          (u/equal? op (ns c"tasks.start")) (start! request root reply)
+          :else
+          (let [entry (store/get (registry) (utf8 (u/text id))) task (store/get entry c"process") value (store/dictionary)]
+            (if (= (p/cast i64 task) 0) (fail! reply c"Unknown task")
+              (if (u/equal? op (ns c"tasks.send"))
+                (let [text (store/get request c"text") data (msg (ptr i8) (u/text text) (sel c"dataUsingEncoding:") [u64] 4)
+                      size (msg u64 data (sel c"length") [])
+                      fd (msg i32 (store/get entry c"control") (sel c"fileDescriptor") [])]
+                  (if (and (store/flag? entry c"streaming") (> size 0) (<= size 4096)
+                           (= (write fd (msg (ptr i8) data (sel c"bytes") []) size) (p/cast i64 size)))
+                    (do (store/put! reply c"value" (store/flag true)) (do))
+                    (fail! reply c"Could not send task input")))
+                (do
+                (when (and (u/equal? op (ns c"tasks.cancel")) (not (store/flag? entry c"cancelled")) (!= (msg i8 task (sel c"isRunning") []) (: 0 i8)))
+                  (msg i64 (store/get entry c"control") (sel c"closeFile") [])
+                  (store/put! entry c"cancelled" (store/flag true)) (do))
+                (let [buffer (p/alloc-static (array i8 32768))
+                      n (read (msg i32 (store/get entry c"output") (sel c"fileDescriptor") []) (p/cast (ptr i8) buffer) 32768)]
+                  (when (> n 0)
+                    (let [data (msg (ptr i8) (class c"NSData") (sel c"dataWithBytes:length:") [(ptr i8) u64] (p/cast (ptr i8) buffer) (p/cast u64 n))]
+                      (store/put! value c"output" (msg (ptr i8) data (sel c"base64EncodedStringWithOptions:") [u64] 0)) (do)))
+                (if (or (> n 0) (!= (msg i8 task (sel c"isRunning") []) (: 0 i8)))
+                  (store/put! value c"state" (ns c"running"))
+                  (do (store/put! value c"exitCode" (store/number (p/cast f64 (msg i32 task (sel c"terminationStatus") []))))
+                      (msg i64 (registry) (sel c"removeObjectForKey:") [(ptr i8)] id)
+                      (store/put! value c"state" (ns c"exited")))))
+                (store/put! reply c"value" value) (do))))))
+    reply))
+
+(defn shutdown! [] (-> void)
+  (let [tasks (msg (ptr i8) (registry) (sel c"allValues") [])]
+    (for [i 0 (store/count tasks)]
+      (msg i64 (store/get (store/at tasks i) c"control") (sel c"closeFile") []) (do))))

@@ -1,0 +1,242 @@
+(module lith.animation)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+
+(export Easing
+        Animation
+        AnimationSample
+        SpringConfig
+        Spring
+        easing-linear
+        easing-ease-in
+        easing-ease-out
+        easing-ease-in-out
+        easing-cubic-bezier
+        easing-sample
+        animation-now
+        animation-new
+        animation-repeat
+        animation-sample
+        spring-config
+        spring-new
+        spring-retarget!
+        spring-step!
+        spring-value
+        spring-active?)
+
+(extern CACurrentMediaTime :cc (cc/C) [] (-> f64))
+
+(extern fabs :cc (cc/C) [f64] (-> f64))
+
+(defstruct Easing [(x1 f64) (y1 f64) (x2 f64) (y2 f64)])
+
+(defstruct Animation
+  [(start f64)
+   (delay f64)
+   (duration f64)
+   (iterations i64)
+   (autoreverse bool)
+   (easing Easing)])
+
+(defstruct AnimationSample [(value f32) (cycle i64) (finished bool)])
+
+(defstruct SpringConfig
+  [(stiffness f64) (damping f64) (mass f64) (epsilon f64)])
+
+(defstruct Spring
+  [(value f64) (velocity f64) (target f64) (config SpringConfig) (active bool)])
+
+(defn easing-cubic-bezier [(x1 f64) (y1 f64) (x2 f64) (y2 f64)] (-> Easing)
+  (Easing
+    :x1 (cond (< x1 0.0) 0.0 (> x1 1.0) 1.0 :else x1)
+    :y1 y1
+    :x2 (cond (< x2 0.0) 0.0 (> x2 1.0) 1.0 :else x2)
+    :y2 y2))
+
+(defn easing-linear [] (-> Easing)
+  (easing-cubic-bezier 0.0 0.0 1.0 1.0))
+
+(defn easing-ease-in [] (-> Easing)
+  (easing-cubic-bezier 0.42 0.0 1.0 1.0))
+
+(defn easing-ease-out [] (-> Easing)
+  (easing-cubic-bezier 0.0 0.0 0.58 1.0))
+
+(defn easing-ease-in-out [] (-> Easing)
+  (easing-cubic-bezier 0.42 0.0 0.58 1.0))
+
+(defn bezier-coordinate [(t f64) (a f64) (b f64)] (-> f64)
+  (let [inverse (- 1.0 t)]
+    (+ (* (* (* 3.0 inverse) inverse) (* t a))
+       (+ (* (* (* 3.0 inverse) t) (* t b)) (* (* t t) t)))))
+
+(defn bezier-derivative [(t f64) (a f64) (b f64)] (-> f64)
+  (let [inverse (- 1.0 t)]
+    (+ (* (* (* 3.0 inverse) inverse) a)
+       (+ (* (* (* 6.0 inverse) t) (- b a)) (* (* 3.0 (* t t)) (- 1.0 b))))))
+
+;;; Invert the Bézier x-coordinate, then evaluate y. Newton iteration handles
+;;; ordinary curves; bounded bisection guarantees convergence for flat tangents.
+(defn easing-sample [(easing Easing) (input f64)] (-> f64)
+  (let [x (cond (< input 0.0) 0.0 (> input 1.0) 1.0 :else input)
+        (mut t) x
+        (mut use-bisection) false]
+    (do
+      (for [i 0 8]
+        (let [error
+                (- (bezier-coordinate (load t)
+                                      (.x1 easing)
+                                      (.x2 easing))
+                   x)
+              derivative
+                (bezier-derivative (load t)
+                                   (.x1 easing)
+                                   (.x2 easing))]
+          (if (< (fabs derivative) 0.000001)
+              (set! use-bisection true)
+              (let [next (- (load t) (/ error derivative))]
+                (if (or (< next 0.0) (> next 1.0))
+                    (set! use-bisection true)
+                    (set! t next))))))
+      (if (load use-bisection)
+          (let [(mut low) 0.0
+                (mut high) 1.0]
+            (do
+              (for [i 0 24]
+                (let [middle (* (+ (load low) (load high)) 0.5)
+                      estimate
+                        (bezier-coordinate middle
+                                           (.x1 easing)
+                                           (.x2 easing))]
+                  (do
+                    (set! t middle)
+                    (if (< estimate x) (set! low middle) (set! high middle)))))
+              0))
+          0)
+      (bezier-coordinate (load t) (.y1 easing) (.y2 easing)))))
+
+(defn animation-now [] (-> f64)
+  (CACurrentMediaTime))
+
+(defn animation-new [(start f64)
+                     (delay f64)
+                     (duration f64)
+                     (easing Easing)] (-> Animation)
+  (Animation
+    :start start
+    :delay (if (> delay 0.0) delay 0.0)
+    :duration (if (> duration 0.000001) duration 0.000001)
+    :iterations 1
+    :autoreverse false
+    :easing easing))
+
+;;; `iterations <= 0` repeats indefinitely, matching GPUI's `.repeat()` use.
+(defn animation-repeat [(animation Animation)
+                        (iterations i64)
+                        (autoreverse bool)] (-> Animation)
+  (Animation
+    :start (.start animation)
+    :delay (.delay animation)
+    :duration (.duration animation)
+    :iterations iterations
+    :autoreverse autoreverse
+    :easing (.easing animation)))
+
+(defn animation-sample [(animation Animation) (now f64)] (-> AnimationSample)
+  (let [elapsed (- (- now (.start animation)) (.delay animation))]
+    (if (<= elapsed 0.0)
+        (AnimationSample
+          :value 0.0
+          :cycle 0
+          :finished false)
+        (let [duration (.duration animation)
+              raw-cycle (primitive/cast i64 (/ elapsed duration))
+              iterations (.iterations animation)
+              finite (> iterations 0)
+              finished (and finite (>= raw-cycle iterations))
+              cycle (if finished (- iterations 1) raw-cycle)
+              local
+                (if finished
+                    1.0
+                    (/ (- elapsed (* (primitive/cast f64 raw-cycle) duration))
+                       duration))
+              directed
+                (if (and (.autoreverse animation) (= (% cycle 2) 1))
+                    (- 1.0 local)
+                    local)]
+          (AnimationSample
+            :value
+              (primitive/cast f32
+                              (easing-sample (.easing animation) directed))
+            :cycle cycle
+            :finished finished)))))
+
+(defn spring-config [(stiffness f64)
+                     (damping f64)
+                     (mass f64)
+                     (epsilon f64)] (-> SpringConfig)
+  (SpringConfig
+    :stiffness (if (> stiffness 0.0) stiffness 170.0)
+    :damping (if (>= damping 0.0) damping 14.0)
+    :mass (if (> mass 0.0) mass 1.0)
+    :epsilon (if (> epsilon 0.0) epsilon 0.001)))
+
+(defn spring-new [(value f64) (target f64) (config SpringConfig)] (-> Spring)
+  (Spring
+    :value value
+    :velocity 0.0
+    :target target
+    :config config
+    :active (> (fabs (- value target)) (.epsilon config))))
+
+;;; Retargeting deliberately preserves velocity, allowing rapid input changes
+;;; without discontinuities or restarting a canned easing curve.
+(defn spring-retarget! [(spring (mut Spring)) (target f64)] (-> i64)
+  (do
+    (set! (.target spring) target)
+    (set! (.active spring) true)
+    0))
+
+(defn spring-value [(spring Spring)] (-> f64)
+  (.value spring))
+
+(defn spring-active? [(spring Spring)] (-> bool)
+  (.active spring))
+
+;;; Semi-implicit Euler integration with 120 Hz substeps remains stable across
+;;; irregular display ticks. Long pauses are bounded instead of injecting a
+;;; destructive frame-sized impulse when a window becomes visible again.
+(defn spring-step! [(spring (mut Spring)) (delta-seconds f64)] (-> f64)
+  (if (not (.active spring))
+      (.value spring)
+      (let [(mut remaining)
+              (cond (< delta-seconds 0.0) 0.0
+                    (> delta-seconds 0.1) 0.1
+                    :else delta-seconds)
+            config (.config spring)]
+        (do
+          (while (> (load remaining) 0.0000001)
+            (let [step
+                    (if (> (load remaining) (/ 1.0 120.0))
+                        (/ 1.0 120.0)
+                        (load remaining))
+                  displacement (- (.value spring) (.target spring))
+                  force
+                    (- (- 0.0 (* (.stiffness config) displacement))
+                       (* (.damping config) (.velocity spring)))
+                  acceleration (/ force (.mass config))]
+              (do
+                (set! (.velocity spring)
+                      (+ (.velocity spring) (* acceleration step)))
+                (set! (.value spring)
+                      (+ (.value spring) (* (.velocity spring) step)))
+                (set! remaining (- (load remaining) step)))))
+          (if (and (<= (fabs (- (.value spring) (.target spring)))
+                       (.epsilon config))
+                   (<= (fabs (.velocity spring)) (.epsilon config)))
+              (do
+                (set! (.value spring) (.target spring))
+                (set! (.velocity spring) 0.0)
+                (set! (.active spring) false))
+              0)
+          (.value spring)))))

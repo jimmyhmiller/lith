@@ -1,0 +1,1 @@
+{"id":"lith.editor","name":"Code Editor","version":"0.2.0","apiVersion":1,"entry":"index.js","capabilities":["panels","workspace.read","workspace.write","panes.manage"]}

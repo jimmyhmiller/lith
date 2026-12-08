@@ -1,0 +1,861 @@
+(module lith.conversation)
+(import "coil.alloc" :as alloc)
+(import "coil.math" :use [min max])
+(import "coil.primitive" :as p)
+(import "lith.native" :use *)
+(import "lith.storage" :as store)
+(import "lith.util" :as u)
+(import "lith.theme" :as theme)
+(import "lith.child" :as child)
+(import "lith.agents" :as agents)
+(import "lith.agent-talk" :as talk)
+(import "lith.prose" :as prose)
+
+;;; Conversations with agents, in a card that floats over the top of the canvas. Each
+;;; agent's program runs out of sight, and Lith shows what it says and does, asks the person
+;;; what it asks, and passes on what they reply. Tucked away, the card becomes a small chat
+;;; in the canvas's bottom right corner, and the agent carries on.
+
+(const MOST 8)
+(const WIDTH 640.0)
+(const HEADER 40.0)
+(const MINI-WIDTH 330.0)
+(const MINI-HEIGHT 118.0)
+(const MARGIN 16.0)
+;;; Seconds a stopped agent has to stop before its program is ended.
+(const GRACE 4.0)
+;;; The end of what an agent's program says on standard error that is kept, in bytes.
+(const ERRORS-KEPT 4096)
+
+(defstruct Agent
+  [(talk (ptr i8))
+   (agent (ptr i8))
+   (title (ptr i8))
+   (child (ptr child/Child))
+   ;; What its program has printed and Lith hasn't read yet, and the end of its errors.
+   (output (ptr i8))
+   (errors (ptr i8))
+   ;; Whether its script has started the agent, so that what it prints is the agent's.
+   (begun bool)
+   (asked-at f64)
+   (stop-at f64)
+   (seen-waiting i64)])
+
+(defstruct Conversations
+  [(all (array (ptr Agent) 8))
+   (count i64)
+   (shown i64)
+   (window (ptr i8)) (root (ptr i8)) (delegate (ptr i8))
+   ;; Where the canvas is, in the window's content.
+   (area Rect)
+   ;; Whether the card is out, and whether the person put the mini chat away.
+   (expanded bool)
+   (dismissed bool)
+   ;; What had the keyboard before the card took it.
+   (before (ptr i8))
+   (card (ptr i8)) (heading (ptr i8)) (collapse (ptr i8)) (rule (ptr i8))
+   (scroll (ptr i8)) (text (ptr i8))
+   (input (ptr i8)) (stop (ptr i8)) (status (ptr i8)) (spinner (ptr i8))
+   (ask (ptr i8)) (ask-text (ptr i8)) (ask-detail (ptr i8)) (ask-hint (ptr i8)) (choices (ptr i8))
+   ;; How long each item's text is in the card, in the order of the items.
+   (lengths (ptr i8))
+   (mini (ptr i8)) (mini-title (ptr i8)) (mini-text (ptr i8)) (mini-input (ptr i8))
+   (mini-open (ptr i8)) (mini-close (ptr i8))
+   (status-shown (ptr i8))
+   (asked-shown (ptr i8))])
+
+(defn state [] (-> (ptr Conversations)) (p/alloc-static Conversations))
+
+(defn nil? [(value (ptr i8))] (-> bool) (= (p/cast i64 value) 0))
+(defn none? [(a (ptr Agent))] (-> bool) (= (p/cast i64 a) 0))
+(defn at [(i i64)] (-> (ptr Agent)) (get (.all (state)) i))
+(defn shown [] (-> (ptr Agent))
+  (let [s (state)] (if (and (>= (.shown s) 0) (< (.shown s) (.count s))) (at (.shown s)) (p/cast (ptr Agent) 0))))
+(defn agent-name [(a (ptr Agent))] (-> (ptr i8)) (store/get (.agent a) c"name"))
+(defn waiting? [(a (ptr Agent))] (-> bool) (> (store/count (talk/waiting (.talk a))) 0))
+(defn visible? [] (-> bool) (.expanded (state)))
+
+(defn cat [(a (ptr i8)) (b (ptr i8)) (c (ptr i8))] (-> (ptr i8)) (u/append (u/append a b) c))
+
+;;; ---- the agents' programs ----------------------------------------------------------------
+
+(defn start-program! [(a (ptr Agent))] (-> void)
+  (let [c (.talk a)
+        held (store/get c c"held")
+        text (agents/speaks? (.agent a) c"text")
+        prompt (if text (talk/with-history c (talk/joined held c"\n\n")) (ns c""))
+        guide (agents/write-guide!)]
+    (if (nil? guide)
+        (do (msg i64 held (sel c"removeAllObjects") [])
+            (talk/ended! c 1 (ns c"Lith couldn't write the guide it gives agents.")))
+        (let [script (agents/script (.agent a) prompt guide (agents/plugins-directory!) (store/get c c"session") (child/login-shell))
+              started (child/start! script (store/get c c"directory") (not text))]
+          (msg i64 (.output a) (sel c"setLength:") [u64] (: 0 u64))
+          (msg i64 (.errors a) (sel c"setLength:") [u64] (: 0 u64))
+          (set! (.begun a) false)
+          (if (= (p/cast i64 started) 0)
+              (do (msg i64 held (sel c"removeAllObjects") [])
+                  (talk/ended! c 127 (ns c"Lith couldn't start your shell to run it.")))
+              (do
+                (set! (.child a) started)
+                (if text
+                    (do (msg i64 held (sel c"removeAllObjects") []) (talk/set-flag! c c"busy" true))
+                    (talk/hello! c))))))))
+
+(defn text-of [(data (ptr i8))] (-> (ptr i8))
+  (msg (ptr i8) (msg (ptr i8) (msg (ptr i8) (class c"NSString") (sel c"alloc") [])
+                     (sel c"initWithData:encoding:") [(ptr i8) u64] data (: 4 u64))
+       (sel c"autorelease") []))
+
+(defn index-of-data [(data (ptr i8)) (text (ptr i8))] (-> u64)
+  (let [found (msg Range data (sel c"rangeOfData:options:range:") [(ptr i8) u64 Range]
+                   (msg (ptr i8) (ns text) (sel c"dataUsingEncoding:") [u64] (: 4 u64)) (: 0 u64)
+                   (Range :location (: 0 u64) :length (msg u64 data (sel c"length") [])))]
+    (if (= (.length found) (: 0 u64)) (: 9223372036854775807 u64) (+ (.location found) (.length found)))))
+
+(defn drop-front! [(data (ptr i8)) (n u64)] (-> void)
+  (msg i64 data (sel c"replaceBytesInRange:withBytes:length:") [Range (ptr i8) u64]
+       (Range :location (: 0 u64) :length n) (nil) (: 0 u64))
+  (do))
+
+;;; Hand on what its program has printed, a whole line at a time, or for a program that
+;;; only prints its answer, as it comes. With ALL, the rest of it as well.
+(defn read! [(a (ptr Agent)) (all bool)] (-> void)
+  (let [out (.output a) c (.talk a)]
+    (when (not (.begun a))
+      (let [after (index-of-data out c"lith-agent-starts:\n")]
+        (when (!= after (: 9223372036854775807 u64))
+          (drop-front! out after)
+          (set! (.begun a) true))))
+    (when (.begun a)
+      (if (agents/speaks? (.agent a) c"text")
+          ;; Up to the last whole line, so that no character is cut in two.
+          (let [end (if all (msg u64 out (sel c"length") []) (index-of-last-line out))]
+            (when (> end (: 0 u64))
+              (talk/printed! c (text-of (msg (ptr i8) out (sel c"subdataWithRange:") [Range] (Range :location (: 0 u64) :length end))))
+              (drop-front! out end)))
+          (let [(mut going) true]
+            (while (load going)
+              (let [end (index-of-data out c"\n")]
+                (if (= end (: 9223372036854775807 u64))
+                    (set! going false)
+                    (let [line (text-of (msg (ptr i8) out (sel c"subdataWithRange:") [Range] (Range :location (: 0 u64) :length end)))]
+                      (drop-front! out end)
+                      (when (not (nil? line)) (talk/heard! c line)))))))))))
+
+(defn index-of-last-line [(data (ptr i8))] (-> u64)
+  (let [found (msg Range data (sel c"rangeOfData:options:range:") [(ptr i8) u64 Range]
+                   (msg (ptr i8) (ns c"\n") (sel c"dataUsingEncoding:") [u64] (: 4 u64)) (: 4 u64)
+                   (Range :location (: 0 u64) :length (msg u64 data (sel c"length") [])))]
+    (if (= (.length found) (: 0 u64)) (: 0 u64) (+ (.location found) (: 1 u64)))))
+
+(defn keep-errors! [(a (ptr Agent))] (-> void)
+  (let [errors (.errors a) n (msg u64 errors (sel c"length") [])]
+    (when (> n (p/cast u64 ERRORS-KEPT)) (drop-front! errors (- n (p/cast u64 ERRORS-KEPT))))))
+
+;;; What a program that ended said on standard error, less what the person's shell says
+;;; every time it starts.
+(defn last-errors [(a (ptr Agent))] (-> (ptr i8))
+  (let [text (text-of (.errors a))] (if (nil? text) (ns c"") text)))
+
+;;; Keep one agent's program going: start it when there is something to tell it, hand on
+;;; what it says, and notice when it ends.
+(defn tend! [(a (ptr Agent))] (-> void)
+  (let [c (.talk a) held (store/get c c"held")]
+    (when (and (= (p/cast i64 (.child a)) 0) (> (store/count held) 0))
+      (start-program! a))
+    (let [running (.child a)]
+      (when (!= (p/cast i64 running) 0)
+        (child/drain! (.output running) (.output a))
+        (when (child/drain! (.errors running) (.errors a)) (keep-errors! a))
+        (read! a false)
+        (let [out (store/get c c"out")]
+          (for [i 0 (store/count out)] (child/send! running (store/at out i)))
+          (msg i64 out (sel c"removeAllObjects") [])
+          (child/flush! running))
+        (when (and (> (.stop-at a) 0.0) (> (- (CACurrentMediaTime) (.stop-at a)) GRACE))
+          (set! (.stop-at a) 0.0)
+          (child/stop! running true))
+        (when (not (talk/busy? c)) (set! (.stop-at a) 0.0))
+        (when (not (child/running? running))
+          (child/drain! (.output running) (.output a))
+          (child/drain! (.errors running) (.errors a))
+          (read! a true)
+          (let [status (.status running)]
+            (child/free! running)
+            (set! (.child a) (p/cast (ptr child/Child) 0))
+            (talk/ended! c status (last-errors a))))))))
+
+;;; ---- starting and ending conversations ---------------------------------------------------
+
+(defn free-agent! [(a (ptr Agent))] (-> void)
+  (when (!= (p/cast i64 (.child a)) 0) (child/free! (.child a)))
+  (release (.talk a)) (release (.agent a)) (release (.title a)) (release (.output a)) (release (.errors a))
+  (alloc/destroy [Agent] (alloc/malloc-allocator) a))
+
+(defn forget! [(index i64)] (-> void)
+  (let [s (state)]
+    (free-agent! (at index))
+    (for [i index (- (.count s) 1)] (set! (.all s) i (at (+ i 1))))
+    (set! (.count s) (- (.count s) 1))
+    (when (>= (.shown s) index) (set! (.shown s) (- (.shown s) 1)))))
+
+;;; Make room for another conversation by forgetting the oldest one that is over. False if
+;;; every one is still going.
+(defn room! [] (-> bool)
+  (let [s (state) (mut found) -1]
+    (when (>= (.count s) MOST)
+      (for [k 0 (.count s)]
+        (let [i (- (.count s) 1 k)]
+          (when (not (talk/busy? (.talk (at i)))) (set! found i))))
+      (when (>= (load found) 0) (forget! (load found))))
+    (< (.count s) MOST)))
+
+;;; Have AGENT do what PROMPT says in DIRECTORY, and show the conversation. KEY says whether
+;;; the person is to type there next. The reason it couldn't, or null.
+(defn start! [(agent (ptr i8)) (prompt (ptr i8)) (directory (ptr i8)) (key bool)] (-> (ptr i8))
+  (if (not (room!))
+      c"Eight agents are at work. Stop one before asking another."
+      (let [s (state)
+            speaks (store/get agent c"speaks")
+            plugins (agents/plugins-directory!)
+            guide (agents/guide-path)
+            a (alloc/box! (alloc/malloc-allocator) Agent
+                (Agent :talk (talk/conversation (if (store/kind? speaks c"NSString") speaks (ns c"text")) directory plugins (agents/instructions guide))
+                       :agent (u/retain agent) :title (u/retain (agents/title prompt))
+                       :child (p/cast (ptr child/Child) 0)
+                       :output (new c"NSMutableData") :errors (new c"NSMutableData")
+                       :begun false :asked-at (CACurrentMediaTime) :stop-at 0.0 :seen-waiting 0))]
+        (set! (.all s) (.count s) a)
+        (set! (.count s) (+ (.count s) 1))
+        (talk/say! (.talk a) prompt)
+        (tend! a)
+        (show! (- (.count s) 1) key)
+        (p/cast (ptr i8) 0))))
+
+;;; Ask every agent to end, at once. Lith is quitting.
+(defn stop-all! [] (-> void)
+  (let [s (state)]
+    (for [i 0 (.count s)]
+      (let [running (.child (at i))]
+        (when (!= (p/cast i64 running) 0) (child/stop! running false))))))
+
+(defn working? [] (-> bool)
+  (let [s (state) (mut any) false]
+    (for [i 0 (.count s)] (when (or (talk/busy? (.talk (at i))) (!= (p/cast i64 (.child (at i))) 0)) (set! any true)))
+    (load any)))
+
+;;; ---- the card and the mini chat -------------------------------------------------------
+
+(defn color [(name (ptr i8))] (-> (ptr i8)) (theme/color-of name))
+
+(defn red [] (-> (ptr i8)) (msg (ptr i8) (class c"NSColor") (sel c"systemRedColor") []))
+
+(defn look [(size f64) (weight f64) (tint (ptr i8))] (-> prose/Look)
+  (prose/Look :size size :weight weight :color tint :code (color c"text")))
+
+(defn shade [] (-> (ptr i8))
+  (msg (ptr i8) (color c"text") (sel c"colorWithAlphaComponent:") [f64] 0.06))
+
+;;; One line of what the agent did: a mark for how it went, what, and exactly what.
+(defn did-piece [(item (ptr i8)) (before f64)] (-> (ptr i8))
+  (let [state (store/get item c"state")
+        failed (talk/is? state c"failed")
+        mark (cond (talk/is? state c"running") (ns c"◦  ") failed (ns c"✕  ") :else (ns c"✓  "))
+        style (prose/paragraph before 22.0 0.0)
+        detail (store/get item c"detail")
+        flat (msg (ptr i8) (u/text detail) (sel c"stringByReplacingOccurrencesOfString:withString:") [(ptr i8) (ptr i8)] (ns c"\n") (ns c" "))
+        out (prose/plain mark (prose/attributes (ui-font-exact 12.0 0.3) (if failed (red) (color c"muted")) style))
+        result (u/text (store/get item c"result"))]
+    (msg i64 style (sel c"setLineBreakMode:") [i64] 4)
+    (prose/add! out (prose/plain (store/get item c"text") (prose/attributes (ui-font-exact 12.0 0.0) (color c"muted") style)))
+    (when (> (msg u64 flat (sel c"length") []) (: 0 u64))
+      (prose/add! out (prose/plain (u/append (ns c"   ") flat) (prose/attributes (prose/mono 11.0 0.0) (color c"muted") style))))
+    ;; All of it, and what came of it, where the pointer rests.
+    (msg i64 out (sel c"addAttribute:value:range:") [(ptr i8) (ptr i8) Range] (ns c"NSToolTip")
+         (cat (cat (store/get item c"text") (ns c"\n") (u/text detail)) (ns c"\n\n")
+              (if (> (msg u64 result (sel c"length") []) (: 2000 u64)) (msg (ptr i8) result (sel c"substringToIndex:") [u64] (: 2000 u64)) result))
+         (Range :location (: 0 u64) :length (msg u64 out (sel c"length") [])))
+    out))
+
+;;; ITEM as it is shown, after one of kind BEFORE.
+(defn piece [(item (ptr i8)) (before (ptr i8)) (first bool)] (-> (ptr i8))
+  (let [kind (store/get item c"kind") text (u/text (store/get item c"text"))
+        after-did (talk/is? before c"did")
+        out (msg (ptr i8) (new c"NSMutableAttributedString") (sel c"autorelease") [])]
+    (when (not first) (prose/add! out (prose/plain (ns c"\n") (prose/attributes (ui-font-exact 13.0 0.0) (color c"text") (prose/paragraph 0.0 0.0 0.0)))))
+    (cond (talk/is? kind c"you")
+            (let [style (prose/paragraph (if first 0.0 18.0) 14.0 0.0)]
+              (prose/add! out (prose/plain (ns c"›  ") (prose/attributes (ui-font-exact 13.0 0.5) (color c"accent") style)))
+              (prose/add! out (prose/inline text (look 13.0 0.4 (color c"text")) style)))
+          (talk/is? kind c"said") (prose/add! out (prose/markdown text (look 13.0 0.0 (color c"text")) (if after-did 10.0 8.0) (color c"muted") (shade)))
+          (talk/is? kind c"did") (prose/add! out (did-piece item (if after-did 1.0 8.0)))
+          (talk/is? kind c"error")
+            (prose/add! out (prose/plain text (prose/attributes (ui-font-exact 13.0 0.0) (red) (prose/paragraph 8.0 0.0 0.0))))
+          :else
+            (prose/add! out (prose/plain text (prose/attributes (ui-font-exact 12.0 0.0) (color c"muted") (prose/paragraph 8.0 0.0 0.0)))))
+    out))
+
+(defn at-bottom? [] (-> bool)
+  (let [s (state) clip (msg (ptr i8) (.scroll s) (sel c"contentView") [])
+        seen (msg Rect clip (sel c"bounds") [])
+        whole (msg Rect (.text s) (sel c"frame") [])]
+    (>= (+ (.y seen) (.h seen)) (- (.h whole) 40.0))))
+
+;;; Show what has changed in A's conversation since it was last shown.
+(defn render! [(a (ptr Agent)) (all bool)] (-> void)
+  (let [s (state) c (.talk a) items (talk/items c)
+        from (if all 0 (min (p/cast i64 (store/value c c"dirty")) (store/count (.lengths s))))
+        storage (msg (ptr i8) (.text s) (sel c"textStorage") [])
+        (mut offset) (: 0 u64)]
+    (when (< from (store/count items))
+      (let [following (at-bottom?)]
+        (when all (msg i64 (.lengths s) (sel c"removeAllObjects") []))
+        (for [i 0 from] (set! offset (+ (load offset) (msg u64 (store/at (.lengths s) i) (sel c"unsignedLongLongValue") []))))
+        (msg i64 storage (sel c"beginEditing") [])
+        (msg i64 storage (sel c"deleteCharactersInRange:") [Range]
+             (Range :location (load offset) :length (- (msg u64 storage (sel c"length") []) (load offset))))
+        (msg i64 (.lengths s) (sel c"removeObjectsInRange:") [Range]
+             (Range :location (p/cast u64 from) :length (p/cast u64 (- (store/count (.lengths s)) from))))
+        (for [i from (store/count items)]
+          (let [shown (piece (store/at items i) (if (> i 0) (store/get (store/at items (- i 1)) c"kind") (nil)) (= i 0))]
+            (msg i64 storage (sel c"appendAttributedString:") [(ptr i8)] shown)
+            (store/add! (.lengths s) (store/number (p/cast f64 (msg u64 shown (sel c"length") []))))
+            (do)))
+        (msg i64 storage (sel c"endEditing") [])
+        (when following (msg i64 (.text s) (sel c"scrollRangeToVisible:") [Range]
+                             (Range :location (msg u64 storage (sel c"length") []) :length (: 0 u64))))
+        (do)))
+    (store/put! c c"dirty" (store/number (p/cast f64 (store/count items))))
+    (do)))
+
+(defn placeholder [(a (ptr Agent))] (-> (ptr i8))
+  (let [c (.talk a) asked (if (waiting? a) (talk/question c) (nil))]
+    (cond (and (not (nil? asked)) (store/flag? asked c"open")) (ns c"Type an answer…")
+          (not (nil? asked)) (cat (ns c"Or tell ") (agent-name a) (ns c" what to do instead…"))
+          :else (cat (ns c"Reply to ") (agent-name a) (ns c"…")))))
+
+(defn hide-choices! [] (-> void)
+  (let [s (state) buttons (.choices s)]
+    (for [i 0 (store/count buttons)] (msg i64 (store/at buttons i) (sel c"removeFromSuperview") []))
+    (msg i64 buttons (sel c"removeAllObjects") [])
+    (do)))
+
+(defn text-height [(field (ptr i8)) (width f64)] (-> f64)
+  (if (= (msg u64 (msg (ptr i8) field (sel c"stringValue") []) (sel c"length") []) (: 0 u64)) 0.0
+      (.h (msg Size (msg (ptr i8) field (sel c"cell") []) (sel c"cellSizeForBounds:") [Rect] (rect 0.0 0.0 width 10000.0)))))
+
+;;; What the card says about where A has got to.
+(defn status-of [(a (ptr Agent))] (-> (ptr i8))
+  (let [c (.talk a) seconds (p/cast i64 (- (CACurrentMediaTime) (.asked-at a)))]
+    (cond (store/flag? c c"stopping") (ns c"Stopping…")
+          (waiting? a) (cat (agent-name a) (ns c" is waiting for you") (ns c"   ·   Esc tucks this away"))
+          (talk/busy? c)
+            (u/append (indexed-string c"Working  " (/ seconds 60) (utf8 (if (< (% seconds 60) 10) (ns c":0") (ns c":"))))
+                      (indexed-string c"" (% seconds 60) c"   ·   ⌘. stops it   ·   Esc tucks this away, and it carries on"))
+          :else (ns c"Esc tucks this away"))))
+
+;;; The same, in a word or two, for the mini chat.
+(defn short-status [(a (ptr Agent))] (-> (ptr i8))
+  (let [c (.talk a) seconds (p/cast i64 (- (CACurrentMediaTime) (.asked-at a)))]
+    (cond (store/flag? c c"stopping") (ns c"stopping")
+          (waiting? a) (ns c"needs you")
+          (talk/busy? c)
+            (u/append (indexed-string c"working  " (/ seconds 60) (utf8 (if (< (% seconds 60) 10) (ns c":0") (ns c":"))))
+                      (indexed-string c"" (% seconds 60) c""))
+          :else (ns c"done"))))
+
+;;; The last thing in A's conversation, on one line: what it asks, or else what it last
+;;; said or did.
+(defn latest [(a (ptr Agent))] (-> (ptr i8))
+  (let [c (.talk a) items (talk/items c) (mut found) (nil)]
+    (if (waiting? a)
+        (set! found (u/text (store/get (talk/question c) c"text")))
+        (for [k 0 (store/count items)]
+          (let [item (store/at items (- (store/count items) 1 k)) kind (store/get item c"kind")]
+            (when (nil? (load found))
+              (cond (talk/is? kind c"said")
+                      ;; What it says, without the markdown's marks.
+                      (set! found (msg (ptr i8) (prose/markdown (u/text (store/get item c"text")) (look 12.0 0.0 (color c"text")) 0.0 (color c"muted") (shade))
+                                       (sel c"string") []))
+                    (or (talk/is? kind c"error") (talk/is? kind c"note"))
+                      (set! found (u/text (store/get item c"text")))
+                    (talk/is? kind c"did")
+                      (set! found (cat (u/text (store/get item c"text")) (ns c"  ") (u/text (store/get item c"detail"))))
+                    :else (do))))))
+    (let [one-line (msg (ptr i8) (talk/trimmed (u/text (load found))) (sel c"stringByReplacingOccurrencesOfString:withString:")
+                        [(ptr i8) (ptr i8)] (ns c"\n") (ns c"   "))]
+      (msg (ptr i8) one-line (sel c"stringByReplacingOccurrencesOfString:withString:") [(ptr i8) (ptr i8)] (ns c"\t") (ns c" ")))))
+
+;;; Lay the card out at the top of the canvas, as tall as what it shows needs, up to most
+;;; of the canvas.
+(defn layout! [] (-> void)
+  (let [s (state)
+        area (.area s)
+        w (max 360.0 (min WIDTH (- (.w area) 48.0)))
+        a (shown)
+        busy (and (not (none? a)) (talk/busy? (.talk a)))
+        asking (and (not (none? a)) (waiting? a))
+        inner (- w (* 4.0 MARGIN))
+        text-h (min 120.0 (text-height (.ask-text s) inner))
+        detail-h (min 92.0 (text-height (.ask-detail s) inner))
+        hint-h (text-height (.ask-hint s) inner)
+        buttons-h (if (> (store/count (.choices s)) 0) 34.0 0.0)
+        ask-h (if asking (+ 24.0 text-h (if (> detail-h 0.0) (+ 6.0 detail-h) 0.0) (if (> hint-h 0.0) (+ 6.0 hint-h) 0.0) (if (> buttons-h 0.0) (+ 10.0 buttons-h) 0.0)) 0.0)
+        stop-w (if busy 72.0 0.0)
+        bottom (+ 72.0 (if asking (+ ask-h 8.0) 0.0))]
+    ;; The text is measured at the width it is shown at.
+    (frame! (.scroll s) (rect 0.0 bottom w 100.0))
+    (let [wanted (+ HEADER bottom (max 44.0 (shown-height)))
+          h (max 160.0 (min wanted (* (.h area) 0.72)))
+          x (+ (.x area) (/ (- (.w area) w) 2.0))
+          y (- (+ (.y area) (.h area)) 14.0 h)]
+      (frame! (.card s) (rect x y w h))
+      (frame! (.heading s) (rect (+ MARGIN 2.0) (- h 27.0) (- w (* 2.0 MARGIN) 34.0) 18.0))
+      (frame! (.collapse s) (rect (- w MARGIN 24.0) (- h 30.0) 24.0 24.0))
+      (frame! (.rule s) (rect 0.0 (- h HEADER) w 1.0))
+      (frame! (.scroll s) (rect 0.0 bottom w (- h HEADER bottom)))
+      (frame! (.input s) (rect MARGIN 14.0 (- w (* 2.0 MARGIN) (if busy (+ stop-w 8.0) 0.0)) 28.0))
+      (frame! (.stop s) (rect (- w MARGIN stop-w) 13.0 stop-w 30.0))
+      (msg i64 (.stop s) (sel c"setHidden:") [i8] (if busy (: 0 i8) (: 1 i8)))
+      (frame! (.spinner s) (rect MARGIN 50.0 16.0 16.0))
+      (frame! (.status s) (rect (+ MARGIN (if (and busy (not asking)) 22.0 0.0)) 49.0 (- w (* 2.0 MARGIN) 22.0) 18.0))
+      (msg i64 (.ask s) (sel c"setHidden:") [i8] (if asking (: 0 i8) (: 1 i8)))
+      (frame! (.ask s) (rect MARGIN 72.0 (- w (* 2.0 MARGIN)) ask-h))
+      (let [(mut top) (- ask-h 12.0 text-h)]
+        (frame! (.ask-text s) (rect MARGIN (load top) inner text-h))
+        (when (> detail-h 0.0) (set! top (- (load top) 6.0 detail-h)))
+        (frame! (.ask-detail s) (rect MARGIN (load top) inner detail-h))
+        (when (> hint-h 0.0) (set! top (- (load top) 6.0 hint-h)))
+        (frame! (.ask-hint s) (rect MARGIN (load top) inner hint-h))
+        (let [(mut left) MARGIN]
+          (for [i 0 (store/count (.choices s))]
+            (let [b (store/at (.choices s) i)
+                  bw (min (- inner (- (load left) MARGIN)) (+ 24.0 (.w (msg Size (msg (ptr i8) b (sel c"cell") []) (sel c"cellSize") []))))]
+              (frame! b (rect (load left) 12.0 (max 60.0 bw) 30.0))
+              (set! left (+ (load left) (max 60.0 bw) 8.0))))))
+      (do))))
+
+;;; How tall the conversation's text is, laid out at the width it has.
+(defn shown-height [] (-> f64)
+  (let [s (state)
+        manager (msg (ptr i8) (.text s) (sel c"layoutManager") [])
+        container (msg (ptr i8) (.text s) (sel c"textContainer") [])]
+    (msg i64 manager (sel c"ensureLayoutForTextContainer:") [(ptr i8)] container)
+    (+ (.h (msg Rect manager (sel c"usedRectForTextContainer:") [(ptr i8)] container)) 28.0)))
+
+;;; Put the mini chat in the canvas's bottom right corner.
+(defn layout-mini! [] (-> void)
+  (let [s (state) area (.area s) w MINI-WIDTH h MINI-HEIGHT]
+    (frame! (.mini s) (rect (- (+ (.x area) (.w area)) w 16.0) (+ (.y area) 16.0) w h))
+    (frame! (.mini-title s) (rect 14.0 (- h 30.0) (- w 50.0) 18.0))
+    (frame! (.mini-close s) (rect (- w 32.0) (- h 32.0) 24.0 24.0))
+    (frame! (.mini-text s) (rect 14.0 44.0 (- w 28.0) 34.0))
+    (frame! (.mini-open s) (rect 0.0 40.0 (- w 36.0) (- h 40.0)))
+    (frame! (.mini-input s) (rect 10.0 10.0 (- w 20.0) 26.0))
+    (do)))
+
+(defn button-for [(title (ptr i8)) (tag i64)] (-> (ptr i8))
+  (let [s (state) b (u/button (.ask s) (utf8 title) (rect 0.0 0.0 80.0 30.0) (.delegate s) c"choose:" tag)]
+    (msg i64 (msg (ptr i8) b (sel c"cell") []) (sel c"setLineBreakMode:") [i64] 4)
+    b))
+
+;;; Show what A is being asked, if it has changed.
+(defn asking! [(a (ptr Agent))] (-> void)
+  (let [s (state) c (.talk a) asked (if (waiting? a) (talk/question c) (nil))
+        same (and (not (nil? asked)) (not (nil? (.asked-shown s))) (u/equal? asked (.asked-shown s)))]
+    (when (not (or same (and (nil? asked) (nil? (.asked-shown s)))))
+      (release (.asked-shown s))
+      (set! (.asked-shown s) (if (nil? asked) (nil) (u/retain asked)))
+      (hide-choices!)
+      (when (not (nil? asked))
+        (let [choices (store/get asked c"choices") several (store/flag? asked c"several")]
+          (msg i64 (.ask-text s) (sel c"setStringValue:") [(ptr i8)] (u/text (store/get asked c"text")))
+          (msg i64 (.ask-detail s) (sel c"setStringValue:") [(ptr i8)] (u/text (store/get asked c"detail")))
+          (msg i64 (.ask-hint s) (sel c"setStringValue:") [(ptr i8)]
+               (cond several (ns c"Pick any of these, then press Return. Or type an answer.")
+                     (store/flag? asked c"open")
+                       (let [descriptions (store/array)]
+                         (for [i 0 (store/count choices)]
+                           (let [d (store/get (store/at choices i) c"description")]
+                             (when (and (store/kind? d c"NSString") (not (talk/empty? d)))
+                               (store/add! descriptions (cat (store/get (store/at choices i) c"label") (ns c" — ") d)) (do))))
+                         (talk/joined descriptions c"\n"))
+                     :else (ns c"")))
+          (for [i 0 (min 4 (store/count choices))]
+            (store/add! (.choices s) (button-for (u/text (store/get (store/at choices i) c"label")) i))
+            (do))))
+      (layout!))))
+
+;;; Bring the mini chat up to date: shown when the card isn't and the person hasn't put
+;;; the conversation away.
+(defn mini! [] (-> void)
+  (let [s (state) a (shown)]
+    (when (not (nil? (.mini s)))
+      (let [wanted (and (not (none? a)) (not (.expanded s)) (not (.dismissed s)))]
+        (msg i64 (.mini s) (sel c"setHidden:") [i8] (if wanted (: 0 i8) (: 1 i8)))
+        (when wanted
+          (let [title (cat (agent-name a) (ns c"  ·  ") (short-status a))
+                text (latest a)]
+            (when (not (u/equal? title (msg (ptr i8) (.mini-title s) (sel c"stringValue") [])))
+              (msg i64 (.mini-title s) (sel c"setStringValue:") [(ptr i8)] title)
+              (msg i64 (.mini-title s) (sel c"setTextColor:") [(ptr i8)] (color (if (waiting? a) c"accent" c"text")))
+              (msg i64 (.mini-input s) (sel c"setPlaceholderString:") [(ptr i8)] (placeholder a))
+              (do))
+            (when (not (u/equal? text (msg (ptr i8) (.mini-text s) (sel c"stringValue") [])))
+              (msg i64 (.mini-text s) (sel c"setStringValue:") [(ptr i8)] text)
+              (do))))
+        (do)))))
+
+;;; Bring the card up to date with A.
+(defn refresh! [(all bool)] (-> void)
+  (let [s (state) a (shown)]
+    (when (and (not (none? a)) (not (nil? (.card s))))
+      (when (.expanded s)
+        (let [c (.talk a) busy (talk/busy? c) status (status-of a)
+              storage (msg (ptr i8) (.text s) (sel c"textStorage") [])
+              length (msg u64 storage (sel c"length") [])]
+          (render! a all)
+          (asking! a)
+          (when (or all (!= length (msg u64 storage (sel c"length") [])))
+            (layout!))
+          (when (or all (not (u/equal? status (u/text (.status-shown s)))))
+            (release (.status-shown s)) (set! (.status-shown s) (u/retain status))
+            (msg i64 (.status s) (sel c"setStringValue:") [(ptr i8)] status)
+            (msg i64 (.input s) (sel c"setPlaceholderString:") [(ptr i8)] (placeholder a))
+            (msg i64 (.spinner s) (if (and busy (not (waiting? a))) (sel c"startAnimation:") (sel c"stopAnimation:")) [(ptr i8)] (nil))
+            (layout!))
+          (talk/set-flag! c c"unread" false)))
+      (mini!))))
+
+;;; ---- what the person does ----------------------------------------------------------------
+
+(defn typed [(field (ptr i8))] (-> (ptr i8))
+  (let [editor (msg (ptr i8) field (sel c"currentEditor") [])]
+    (msg (ptr i8) (if (nil? editor) field editor) (if (nil? editor) (sel c"stringValue") (sel c"string")) [])))
+
+;;; Send what is typed in FIELD, the card's or the mini chat's.
+(defn send-typed! [(field (ptr i8))] (-> void)
+  (let [a (shown) text (talk/trimmed (typed field))]
+    (when (and (not (none? a)) (not (talk/empty? text)))
+      (let [c (.talk a)]
+        (if (waiting? a) (talk/reply! c text) (do (set! (.asked-at a) (CACurrentMediaTime)) (talk/say! c text)))
+        (msg i64 field (sel c"setStringValue:") [(ptr i8)] (ns c""))
+        (tend! a)
+        (refresh! false)))))
+
+(defn stop-shown! [] (-> void)
+  (let [a (shown)]
+    (when (and (not (none? a)) (talk/busy? (.talk a)))
+      (if (and (talk/stop! (.talk a)) (= (.stop-at a) 0.0))
+          (set! (.stop-at a) (CACurrentMediaTime))
+          (when (!= (p/cast i64 (.child a)) 0)
+            ;; Asked twice, or it can't be asked: end its program.
+            (child/stop! (.child a) true)))
+      (tend! a)
+      (refresh! false))))
+
+(defn within? [(v (ptr i8)) (other (ptr i8))] (-> bool)
+  (and (not (nil? v)) (msg i8 v (sel c"isKindOfClass:") [(ptr i8)] (class c"NSView"))
+       (!= (msg i8 v (sel c"isDescendantOf:") [(ptr i8)] other) (: 0 i8))))
+
+;;; Whether the keyboard is in the card or the mini chat.
+(defn typing-here? [] (-> bool)
+  (let [s (state) responder (msg (ptr i8) (.window s) (sel c"firstResponder") [])]
+    (or (within? responder (.card s)) (within? responder (.mini s)))))
+
+;;; Tuck the card away into the mini chat. The keyboard goes back where it was.
+(defn collapse! [] (-> void)
+  (let [s (state)]
+    (when (.expanded s)
+      (let [had-keys (typing-here?)]
+        (set! (.expanded s) false)
+        (msg i64 (.card s) (sel c"setHidden:") [i8] (: 1 i8))
+        (when had-keys
+          (msg i8 (.window s) (sel c"makeFirstResponder:") [(ptr i8)]
+               (if (within? (.before s) (.root s)) (.before s) (nil)))
+          (do)))
+      (mini!))))
+
+(defn chosen [(self (ptr i8)) (cmd (ptr i8)) (sender (ptr i8))] (-> void)
+  (let [s (state) a (shown) index (msg i64 sender (sel c"tag") [])]
+    (when (and (not (none? a)) (waiting? a))
+      (let [asked (talk/question (.talk a))]
+        (if (store/flag? asked c"several")
+            ;; One of several: add it to what is being typed.
+            (let [label (u/text (store/get (store/at (store/get asked c"choices") index) c"label"))
+                  now (talk/trimmed (typed (.input s)))]
+              (msg i64 (.input s) (sel c"setStringValue:") [(ptr i8)]
+                   (if (talk/empty? now) label (cat now (ns c", ") label)))
+              (do))
+            (do (talk/pick! (.talk a) index) (tend! a) (refresh! false)))))))
+
+(defn stopped [(self (ptr i8)) (cmd (ptr i8)) (sender (ptr i8))] (-> void) (stop-shown!))
+(defn collapsed [(self (ptr i8)) (cmd (ptr i8)) (sender (ptr i8))] (-> void) (collapse!))
+(defn opened [(self (ptr i8)) (cmd (ptr i8)) (sender (ptr i8))] (-> void)
+  (when (not (none? (shown))) (show! (.shown (state)) true)))
+(defn dismissed [(self (ptr i8)) (cmd (ptr i8)) (sender (ptr i8))] (-> void)
+  (let [s (state)]
+    (when (within? (msg (ptr i8) (.window s) (sel c"firstResponder") []) (.mini s))
+      (msg i8 (.window s) (sel c"makeFirstResponder:") [(ptr i8)] (nil)) (do))
+    (set! (.dismissed s) true)
+    (mini!)))
+
+(defn command [(self (ptr i8)) (cmd (ptr i8)) (control (ptr i8)) (editor (ptr i8)) (selector (ptr i8))] (-> i8)
+  (cond (= (p/cast i64 selector) (p/cast i64 (sel c"insertNewline:"))) (do (send-typed! control) (: 1 i8))
+        (= (p/cast i64 selector) (p/cast i64 (sel c"cancelOperation:")))
+          (do (if (.expanded (state)) (collapse!)
+                  (do (msg i8 (.window (state)) (sel c"makeFirstResponder:") [(ptr i8)]
+                           (if (within? (.before (state)) (.root (state))) (.before (state)) (nil)))
+                      (do)))
+              (: 1 i8))
+        :else (: 0 i8)))
+
+(defn delegate-class [] (-> (ptr i8))
+  (let [existing (class c"LithConversationDelegate")]
+    (if (not (nil? existing)) existing
+        (let [cls (objc_allocateClassPair (class c"NSObject") c"LithConversationDelegate" 0)]
+          (method! cls c"choose:" (p/cast (ptr i8) (fnptr-of chosen)) c"v@:@")
+          (method! cls c"stop:" (p/cast (ptr i8) (fnptr-of stopped)) c"v@:@")
+          (method! cls c"collapse:" (p/cast (ptr i8) (fnptr-of collapsed)) c"v@:@")
+          (method! cls c"open:" (p/cast (ptr i8) (fnptr-of opened)) c"v@:@")
+          (method! cls c"dismiss:" (p/cast (ptr i8) (fnptr-of dismissed)) c"v@:@")
+          (method! cls c"control:textView:doCommandBySelector:" (p/cast (ptr i8) (fnptr-of command)) c"c@:@@:")
+          (objc_registerClassPair cls)
+          cls))))
+
+;;; Whether Lith's own handling of EVENT should leave it to the card or the mini chat: a
+;;; click, scroll or gesture over one of them, or a key while one has the keyboard. A
+;;; click anywhere else tucks the card away.
+(defn owns-event? [(event (ptr i8))] (-> bool)
+  (let [s (state) kind (msg i64 event (sel c"type") [])]
+    (cond (or (nil? (.card s)) (!= (p/cast i64 (msg (ptr i8) event (sel c"window") [])) (p/cast i64 (.window s)))) false
+          (or (= kind 10) (= kind 11) (= kind 12)) (typing-here?)
+          (or (and (>= kind 1) (<= kind 9)) (= kind 22) (and (>= kind 29) (<= kind 32)))
+            (let [mine (or (over? (.card s) event) (over? (.mini s) event))]
+              (when (and (= kind 1) (not mine)) (collapse!))
+              mine)
+          :else false)))
+
+(defn over? [(v (ptr i8)) (event (ptr i8))] (-> bool)
+  (and (= (msg i8 v (sel c"isHidden") []) (: 0 i8))
+       (let [pt (msg Point v (sel c"convertPoint:fromView:") [Point (ptr i8)] (msg Point event (sel c"locationInWindow") []) (nil))
+             b (msg Rect v (sel c"bounds") [])]
+         (and (>= (.x pt) 0.0) (< (.x pt) (.w b)) (>= (.y pt) 0.0) (< (.y pt) (.h b))))))
+
+(defn wrapping-label [(parent (ptr i8)) (size f64) (muted bool)] (-> (ptr i8))
+  (let [l (label parent c"" (rect 0.0 0.0 10.0 10.0) size muted)]
+    (msg i64 l (sel c"setAutoresizingMask:") [u64] 0)
+    (msg i64 (msg (ptr i8) l (sel c"cell") []) (sel c"setWraps:") [i8] (: 1 i8))
+    (msg i64 (msg (ptr i8) l (sel c"cell") []) (sel c"setLineBreakMode:") [i64] 0)
+    (msg i64 l (sel c"setSelectable:") [i8] (: 1 i8))
+    l))
+
+(defn floating! [(v (ptr i8))] (-> void)
+  (let [l (layer v)]
+    (msg i64 l (sel c"setCornerRadius:") [f64] 12.0)
+    (msg i64 l (sel c"setBorderWidth:") [f64] 1.0)
+    (msg i64 l (sel c"setShadowOpacity:") [f32] (: 0.22 f32))
+    (msg i64 l (sel c"setShadowRadius:") [f64] 18.0)
+    (msg i64 l (sel c"setShadowOffset:") [Size] (Size :w 0.0 :h -6.0))
+    (msg i64 v (sel c"setHidden:") [i8] (: 1 i8))
+    (do)))
+
+(defn plain-button [(parent (ptr i8)) (symbol (ptr i8)) (action (ptr i8)) (tip (ptr i8))] (-> (ptr i8))
+  (let [b (u/button parent c"" (rect 0.0 0.0 24.0 24.0) (.delegate (state)) action 0)]
+    (msg i64 b (sel c"setBordered:") [i8] (: 0 i8))
+    (msg i64 b (sel c"setImage:") [(ptr i8)] (symbol-image symbol))
+    (msg i64 b (sel c"setToolTip:") [(ptr i8)] (ns tip))
+    b))
+
+(defn field! [(parent (ptr i8))] (-> (ptr i8))
+  (let [f (new c"NSTextField")]
+    (msg i64 f (sel c"setDelegate:") [(ptr i8)] (.delegate (state)))
+    (msg i64 f (sel c"setBezelStyle:") [u64] (: 1 u64))
+    (msg i64 (msg (ptr i8) f (sel c"cell") []) (sel c"setScrollable:") [i8] (: 1 i8))
+    (msg i64 parent (sel c"addSubview:") [(ptr i8)] f)
+    (release f)
+    f))
+
+;;; Make the card and the mini chat in ROOT, hidden.
+(defn make-views! [(root (ptr i8))] (-> void)
+  (let [s (state)
+        card (view root (rect 0.0 0.0 WIDTH 300.0))
+        mini (view root (rect 0.0 0.0 MINI-WIDTH MINI-HEIGHT))
+        scroll (new c"NSScrollView")
+        text (msg (ptr i8) (msg (ptr i8) (class c"NSTextView") (sel c"alloc") []) (sel c"initWithFrame:") [Rect] (rect 0.0 0.0 WIDTH 300.0))]
+    (set! (.card s) card) (set! (.mini s) mini)
+    (floating! card) (floating! mini)
+    (msg i64 scroll (sel c"setHasVerticalScroller:") [i8] (: 1 i8))
+    (msg i64 scroll (sel c"setAutohidesScrollers:") [i8] (: 1 i8))
+    (msg i64 scroll (sel c"setDrawsBackground:") [i8] (: 0 i8))
+    (msg i64 scroll (sel c"setBorderType:") [i64] 0)
+    (msg i64 text (sel c"setEditable:") [i8] (: 0 i8))
+    (msg i64 text (sel c"setSelectable:") [i8] (: 1 i8))
+    (msg i64 text (sel c"setDrawsBackground:") [i8] (: 0 i8))
+    (msg i64 text (sel c"setRichText:") [i8] (: 1 i8))
+    (msg i64 text (sel c"setVerticallyResizable:") [i8] (: 1 i8))
+    (msg i64 text (sel c"setHorizontallyResizable:") [i8] (: 0 i8))
+    (msg i64 text (sel c"setAutoresizingMask:") [u64] (: 2 u64))
+    (msg i64 text (sel c"setTextContainerInset:") [Size] (Size :w 14.0 :h 14.0))
+    (msg i64 text (sel c"setMaxSize:") [Size] (Size :w 100000.0 :h 10000000.0))
+    (msg i64 (msg (ptr i8) text (sel c"textContainer") []) (sel c"setWidthTracksTextView:") [i8] (: 1 i8))
+    (msg i64 scroll (sel c"setDocumentView:") [(ptr i8)] text)
+    (msg i64 card (sel c"addSubview:") [(ptr i8)] scroll)
+    (set! (.scroll s) scroll) (set! (.text s) text)
+    (release text) (release scroll)
+    (set! (.heading s) (label card c"" (rect 0.0 0.0 10.0 18.0) 12.5 false))
+    (msg i64 (.heading s) (sel c"setAutoresizingMask:") [u64] 0)
+    (msg i64 (.heading s) (sel c"setFont:") [(ptr i8)] (ui-font-exact 12.5 0.5))
+    (msg i64 (msg (ptr i8) (.heading s) (sel c"cell") []) (sel c"setLineBreakMode:") [i64] 4)
+    (set! (.collapse s) (plain-button card c"arrow.down.right.and.arrow.up.left" c"collapse:" c"Tuck away (Esc)"))
+    (set! (.rule s) (view card (rect 0.0 0.0 10.0 1.0)))
+    (set! (.input s) (field! card))
+    (set! (.stop s) (u/button card c"Stop" (rect 0.0 0.0 72.0 30.0) (.delegate s) c"stop:" 0))
+    (msg i64 (.stop s) (sel c"setKeyEquivalent:") [(ptr i8)] (ns c"."))
+    (msg i64 (.stop s) (sel c"setKeyEquivalentModifierMask:") [u64] (: 1048576 u64))
+    (set! (.spinner s) (new c"NSProgressIndicator"))
+    (msg i64 (.spinner s) (sel c"setStyle:") [u64] (: 1 u64))
+    (msg i64 (.spinner s) (sel c"setControlSize:") [u64] (: 1 u64))
+    (msg i64 (.spinner s) (sel c"setDisplayedWhenStopped:") [i8] (: 0 i8))
+    (msg i64 card (sel c"addSubview:") [(ptr i8)] (.spinner s))
+    (set! (.status s) (label card c"" (rect 0.0 0.0 10.0 18.0) 11.0 true))
+    (msg i64 (.status s) (sel c"setAutoresizingMask:") [u64] 0)
+    (msg i64 (msg (ptr i8) (.status s) (sel c"cell") []) (sel c"setLineBreakMode:") [i64] 4)
+    (set! (.ask s) (view card (rect 0.0 0.0 10.0 10.0)))
+    (msg i64 (layer (.ask s)) (sel c"setCornerRadius:") [f64] 10.0)
+    (msg i64 (layer (.ask s)) (sel c"setBorderWidth:") [f64] 1.0)
+    (set! (.ask-text s) (wrapping-label (.ask s) 13.0 false))
+    (msg i64 (.ask-text s) (sel c"setFont:") [(ptr i8)] (ui-font-exact 13.0 0.4))
+    (set! (.ask-detail s) (wrapping-label (.ask s) 11.0 true))
+    (msg i64 (.ask-detail s) (sel c"setFont:") [(ptr i8)] (prose/mono 11.0 0.0))
+    (set! (.ask-hint s) (wrapping-label (.ask s) 11.0 true))
+    (set! (.choices s) (new c"NSMutableArray"))
+    (set! (.lengths s) (new c"NSMutableArray"))
+    ;; The mini chat: who and how it is going, the latest, and a place to reply.
+    (set! (.mini-title s) (label mini c"" (rect 0.0 0.0 10.0 18.0) 12.0 false))
+    (msg i64 (.mini-title s) (sel c"setAutoresizingMask:") [u64] 0)
+    (msg i64 (.mini-title s) (sel c"setFont:") [(ptr i8)] (ui-font-exact 12.0 0.5))
+    (msg i64 (msg (ptr i8) (.mini-title s) (sel c"cell") []) (sel c"setLineBreakMode:") [i64] 4)
+    (set! (.mini-text s) (label mini c"" (rect 0.0 0.0 10.0 34.0) 12.0 true))
+    (msg i64 (.mini-text s) (sel c"setAutoresizingMask:") [u64] 0)
+    (msg i64 (msg (ptr i8) (.mini-text s) (sel c"cell") []) (sel c"setWraps:") [i8] (: 1 i8))
+    (msg i64 (msg (ptr i8) (.mini-text s) (sel c"cell") []) (sel c"setTruncatesLastVisibleLine:") [i8] (: 1 i8))
+    (msg i64 (.mini-text s) (sel c"setMaximumNumberOfLines:") [i64] 2)
+    ;; A clear button over the title and the latest opens the card.
+    (set! (.mini-open s) (u/button mini c"" (rect 0.0 0.0 10.0 10.0) (.delegate s) c"open:" 0))
+    (msg i64 (.mini-open s) (sel c"setBordered:") [i8] (: 0 i8))
+    (msg i64 (.mini-open s) (sel c"setTransparent:") [i8] (: 1 i8))
+    (msg i64 (.mini-open s) (sel c"setToolTip:") [(ptr i8)] (ns c"Open the conversation"))
+    (set! (.mini-close s) (plain-button mini c"xmark" c"dismiss:" c"Put away. It carries on; the palette has it."))
+    (set! (.mini-input s) (field! mini))
+    (layout-mini!)
+    (do)))
+
+(defn apply-theme! [] (-> void)
+  (let [s (state)]
+    (when (not (nil? (.card s)))
+      (for [i 0 2]
+        (let [v (if (= i 0) (.card s) (.mini s))]
+          (theme/background! v c"surface")
+          (msg i64 (layer v) (sel c"setBorderColor:") [(ptr i8)] (msg (ptr i8) (color c"border") (sel c"CGColor") []))
+          (msg i64 (layer v) (sel c"setShadowColor:") [(ptr i8)]
+               (msg (ptr i8) (msg (ptr i8) (class c"NSColor") (sel c"blackColor") []) (sel c"CGColor") []))
+          (do)))
+      (msg i64 (.text s) (sel c"setLinkTextAttributes:") [(ptr i8)]
+           (let [d (store/dictionary)] (store/put! d c"NSColor" (color c"accent")) d))
+      (msg i64 (.text s) (sel c"setSelectedTextAttributes:") [(ptr i8)]
+           (let [d (store/dictionary)] (store/put! d c"NSBackgroundColor" (color c"selection")) d))
+      (theme/background! (.ask s) c"canvas")
+      (theme/background! (.rule s) c"border")
+      (msg i64 (layer (.ask s)) (sel c"setBorderColor:") [(ptr i8)] (msg (ptr i8) (color c"border") (sel c"CGColor") []))
+      (theme/foreground! (.heading s) c"text")
+      (theme/foreground! (.status s) c"muted")
+      (theme/foreground! (.ask-text s) c"text")
+      (theme/foreground! (.ask-detail s) c"muted")
+      (theme/foreground! (.ask-hint s) c"muted")
+      (theme/foreground! (.mini-text s) c"muted")
+      (msg i64 (.collapse s) (sel c"setContentTintColor:") [(ptr i8)] (color c"muted"))
+      (msg i64 (.mini-close s) (sel c"setContentTintColor:") [(ptr i8)] (color c"muted"))
+      (msg i64 (.mini-title s) (sel c"setStringValue:") [(ptr i8)] (ns c""))
+      (refresh! true))))
+
+;;; Show conversation INDEX in the card. KEY says whether the person is to type there next.
+(defn show! [(index i64) (key bool)] (-> void)
+  (let [s (state) a (at index) changed (!= index (.shown s))]
+    (set! (.shown s) index)
+    (when (not (nil? (.card s)))
+      (set! (.expanded s) true)
+      (set! (.dismissed s) false)
+      (msg i64 (.heading s) (sel c"setStringValue:") [(ptr i8)] (cat (agent-name a) (ns c"  ·  ") (.title a)))
+      (when changed
+        (release (.asked-shown s)) (set! (.asked-shown s) (nil))
+        (hide-choices!))
+      (msg i64 (.card s) (sel c"setHidden:") [i8] (: 0 i8))
+      (apply-theme!)
+      (when key
+        (when (not (typing-here?))
+          (release (.before s))
+          (set! (.before s) (u/retain (msg (ptr i8) (.window s) (sel c"firstResponder") []))))
+        (msg i64 (.window s) (sel c"makeKeyWindow") [])
+        (msg i8 (.window s) (sel c"makeFirstResponder:") [(ptr i8)] (.input s))
+        (do)))
+    (talk/set-flag! (.talk a) c"unread" false)))
+
+;;; Show the conversation that most wants the person: one waiting for them, then one that
+;;; has finished since they last looked, then the newest.
+(defn most-wanted [] (-> i64)
+  (let [s (state) (mut best) (- (.count s) 1)]
+    (for [i 0 (.count s)] (when (store/flag? (.talk (at i)) c"unread") (set! best i)))
+    (for [i 0 (.count s)] (when (waiting? (at i)) (set! best i)))
+    (load best)))
+
+;;; What the palette calls conversation INDEX.
+(defn entry-title [(index i64)] (-> (ptr i8))
+  (let [a (at index)]
+    (cat (agent-name a) (ns c": ") (.title a))))
+
+(defn state-word [(index i64)] (-> (ptr i8))
+  (let [a (at index) c (.talk a)]
+    (cond (waiting? a) (ns c"needs you") (talk/busy? c) (ns c"working") (store/flag? c c"unread") (ns c"done") :else (ns c""))))
+
+(defn count [] (-> i64) (.count (state)))
+
+(defn symbol-image [(name (ptr i8))] (-> (ptr i8))
+  (msg (ptr i8) (class c"NSImage") (sel c"imageWithSystemSymbolName:accessibilityDescription:") [(ptr i8) (ptr i8)] (ns name) (nil)))
+
+;;; ---- in Lith's window --------------------------------------------------------------------
+
+;;; Make the card and the mini chat in WINDOW's content, over everything there. Call it
+;;; after the canvas is made, so they lie over its panes.
+(defn attach! [(window (ptr i8))] (-> void)
+  (let [s (state)]
+    (set! (.window s) window)
+    (set! (.root s) (msg (ptr i8) window (sel c"contentView") []))
+    (set! (.delegate s) (msg (ptr i8) (delegate-class) (sel c"new") []))
+    (make-views! (.root s))
+    (apply-theme!)))
+
+;;; The canvas is now at AREA, in the window's content: keep the card and the mini chat on it.
+(defn place! [(area Rect)] (-> void)
+  (let [s (state)]
+    (set! (.area s) area)
+    (when (not (nil? (.card s)))
+      (layout-mini!)
+      (when (.expanded s) (layout!)))))
+
+;;; Keep every conversation going. Called each time round Lith's loop.
+(defn pump! [] (-> void)
+  (let [s (state) app (msg (ptr i8) (class c"NSApplication") (sel c"sharedApplication") [])]
+    (for [i 0 (.count s)]
+      (let [a (at i) before (store/count (talk/waiting (.talk a)))]
+        (tend! a)
+        (let [now (store/count (talk/waiting (.talk a)))]
+          (when (> now before)
+            ;; Something new to answer. Put it where the person will see it, without taking
+            ;; the keyboard, and if they are in another app, tell them.
+            (when (and (not (.expanded s)) (or (.dismissed s) (!= i (.shown s))))
+              (set! (.shown s) i) (set! (.dismissed s) false))
+            (when (= (msg i8 app (sel c"isActive") []) (: 0 i8))
+              (msg i64 app (sel c"requestUserAttention:") [u64] (: 10 u64)) (do))))))
+    (refresh! false)))

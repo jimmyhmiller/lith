@@ -1,0 +1,86 @@
+{
+  "bench": {
+    "commands": {
+      "title": "Benchmark commands",
+      "x": 42,
+      "y": 154,
+      "width": 432,
+      "height": 274,
+      "headerColor": "codeSurface"
+    },
+    "timings": {
+      "title": "Sample timings",
+      "x": 508,
+      "y": 28,
+      "width": 404,
+      "height": 278,
+      "headerColor": "resultSurface"
+    },
+    "stdout": {
+      "title": "Benchmark output",
+      "x": 508,
+      "y": 320,
+      "width": 404,
+      "height": 184,
+      "headerColor": "resultSurface"
+    }
+  },
+  "flask": {
+    "request": {
+      "title": "Flask request",
+      "x": 720,
+      "y": 488,
+      "width": 384,
+      "height": 210,
+      "headerColor": "routeSurface"
+    },
+    "routes": {
+      "title": "URL map",
+      "x": 16,
+      "y": 16,
+      "width": 180,
+      "height": 208,
+      "headerColor": "routeSurface"
+    },
+    "response": {
+      "title": "Flask response",
+      "x": 720,
+      "y": 16,
+      "width": 384,
+      "height": 456,
+      "headerColor": "previewSurface"
+    },
+    "handler": {
+      "title": "Route handler",
+      "x": 212,
+      "y": 16,
+      "width": 492,
+      "height": 180,
+      "headerColor": "routeSurface"
+    },
+    "source": {
+      "title": "Project modules",
+      "x": 212,
+      "y": 156,
+      "width": 492,
+      "height": 156,
+      "headerColor": "modelSurface"
+    },
+    "template": {
+      "title": "Jinja templates",
+      "x": 212,
+      "y": 298,
+      "width": 492,
+      "height": 166,
+      "headerColor": "templateSurface"
+    },
+    "base": {
+      "title": "Supporting templates",
+      "x": 212,
+      "y": 492,
+      "width": 492,
+      "height": 156,
+      "headerColor": "templateSurface"
+    }
+  }
+}

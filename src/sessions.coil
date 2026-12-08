@@ -1,0 +1,177 @@
+(module lith.sessions)
+(import "lith.service" :as service)
+(import "coil.cc" :as cc)
+(import "lith.native" :use *)
+(import "lith.session.transport" :as transport)
+(import "coil.primitive" :as p)
+(import "coil.os" :as os)
+
+(extern chmod :cc (cc/C) [(ptr i8) u16] (-> i32))
+
+(extern getuid :cc (cc/C) [] (-> u32))
+
+(extern getenv :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+
+(defn identifier [] (-> (ptr i8))
+  (msg (ptr i8)
+       (msg (ptr i8) (class c"NSUUID") (sel c"UUID") [])
+       (sel c"UUIDString")
+       []))
+
+(defn directory [] (-> (ptr i8))
+  (let [override (getenv c"LITH_SESSION_DIR")]
+    (if (= (p/cast i64 override) 0)
+      (msg (ptr i8) (ns c"~/.lith/sessions") (sel c"stringByExpandingTildeInPath") [])
+      (ns override))))
+
+(defn valid-id? [(id (ptr i8))] (-> bool)
+  (let [uuid
+          (msg (ptr i8)
+               (msg (ptr i8) (class c"NSUUID") (sel c"alloc") [])
+               (sel c"initWithUUIDString:")
+               [(ptr i8)]
+               (if (!= (msg i8 id (sel c"isKindOfClass:") [(ptr i8)] (class c"NSString")) (: 0 i8)) id (ns c"")))
+        valid (!= (p/cast i64 uuid) 0)]
+    (do (release uuid) valid)))
+
+(defn path [(id (ptr i8))] (-> (ptr i8))
+  (msg (ptr i8)
+       (directory)
+       (sel c"stringByAppendingPathComponent:")
+       [(ptr i8)]
+       (msg (ptr i8)
+            id
+            (sel c"stringByAppendingString:")
+            [(ptr i8)]
+            (ns c".sock"))))
+
+;;; ---- original Lith ---------------------------------------------------------------
+;;; Original Lith keeps each terminal in its own daemon, keyed by a number. A session
+;;; adopting one remembers that number, so it can adopt it again if its service stops.
+
+(const NOT-ORIGINAL -1)
+
+;;; Where original Lith's daemons keep their files, overridable as in original Lith.
+(defn original-file [(original i64) (suffix (ptr i8))] (-> (ptr i8))
+  (let [override (getenv c"TERMINAL_BEVY_RUNTIME_DIR")
+        directory
+          (if (= (p/cast i64 override) 0)
+              (utf8 (indexed-string c"/tmp/.terminal-bevy-"
+                                    (p/cast i64 (getuid))
+                                    c""))
+              override)]
+    (utf8 (indexed-string (utf8 (msg (ptr i8)
+                                     (ns directory)
+                                     (sel c"stringByAppendingString:")
+                                     [(ptr i8)]
+                                     (ns c"/")))
+                          original
+                          suffix))))
+
+(defn original-socket [(original i64)] (-> (ptr i8))
+  (original-file original c".sock"))
+
+;;; Whether original Lith is open. A daemon serves only its newest client and original
+;;; Lith reconnects when dropped, so the two apps must never share a daemon.
+(defn original-running? [] (-> bool)
+  (transport/session-running? (utf8 (msg (ptr i8)
+                                         (ns c"~/.jim/socket")
+                                         (sel c"stringByExpandingTildeInPath")
+                                         []))))
+
+;;; Whether original terminal ORIGINAL is alive: its daemon's pid file names a live
+;;; process and its socket exists. It never connects, which would drop the daemon's
+;;; client.
+(defn original-alive? [(original i64)] (-> bool)
+  (let [saved
+          (msg (ptr i8)
+               (class c"NSString")
+               (sel c"stringWithContentsOfFile:encoding:error:")
+               [(ptr i8) u64 (ptr i8)]
+               (ns (original-file original c".pid"))
+               (: 4 u64)
+               (nil))
+        pid
+          (if (= (p/cast i64 saved) 0)
+              (: 0 i32)
+              (msg i32 saved (sel c"intValue") []))]
+    (and (> pid (: 0 i32))
+         (= (os/kill pid (: 0 i32)) (: 0 i32))
+         (!= (msg i8
+                  (msg (ptr i8)
+                       (class c"NSFileManager")
+                       (sel c"defaultManager")
+                       [])
+                  (sel c"fileExistsAtPath:")
+                  [(ptr i8)]
+                  (ns (original-socket original)))
+             (: 0 i8)))))
+
+;;; Open session ID, starting its service if none is running. If ORIGINAL names a
+;;; daemon that no longer exists, it is cleared and the session starts a new shell,
+;;; as any session does after a restart. COMMAND is the null-terminated argument list a new
+;;; session runs, or null for a shell.
+(defn open! [(id (ptr i8)) (cwd (ptr i8)) (original (ptr i64)) (command (ptr (ptr i8)))] (-> i32)
+  (let [manager
+          (msg (ptr i8) (class c"NSFileManager") (sel c"defaultManager") [])]
+    (do
+      (msg i8
+           manager
+           (sel c"createDirectoryAtPath:withIntermediateDirectories:attributes:error:")
+           [(ptr i8) i8 (ptr i8) (ptr i8)]
+           (directory)
+           (: 1 i8)
+           (nil)
+           (nil))
+      (chmod (utf8 (directory)) (: 448 u16))
+      (if (not (valid-id? id))
+          (: -1 i32)
+          (let [socket (utf8 (path id))
+                ignored
+                  (do
+                    (transport/log-open! socket c"app")
+                    (transport/log! c"app-opens-session id=%s"
+                                    (p/cast i64 (utf8 id))
+                                    0
+                                    0
+                                    0))
+                service (service/service (directory))
+                executable (.executable service)
+                resources (.resources service)]
+            (if (= (load original) NOT-ORIGINAL)
+                (transport/session-run executable socket cwd resources command)
+                (let [existing (transport/session-attach socket)]
+                  (cond (>= existing (: 0 i32)) existing
+                        ; Taking the daemon would start a fight with original Lith.
+                        ; The pane says it is unavailable until Lith is quit.
+                        (original-running?) (: -1 i32)
+                        :else
+                          (let [adopted
+                                  (transport/session-adopt executable
+                                                           socket
+                                                           cwd
+                                                           resources
+                                                           (original-socket (load original)))]
+                            (if (and (< adopted (: 0 i32))
+                                     (= (os/errno) transport/ENOENT))
+                                (do
+                                  (set! original NOT-ORIGINAL)
+                                  (transport/session-open executable
+                                                          socket
+                                                          cwd
+                                                          resources))
+                                adopted))))))))))
+
+;;; End session ID. A service adopting an original daemon ends it as well. If that
+;;; service has stopped, the daemon is ended directly, unless original Lith is open:
+;;; then the terminal is Lith's again, and closing this pane must not kill it.
+(defn kill! [(id (ptr i8)) (original i64)] (-> bool)
+  (transport/log! c"app-kills-session id=%s" (p/cast i64 (utf8 id)) 0 0 0)
+  (and (valid-id? id)
+       (let [socket (utf8 (path id))]
+         (if (or (= original NOT-ORIGINAL)
+                 (transport/session-running? socket))
+             (= (transport/session-kill socket) (: 0 i32))
+             (or (original-running?)
+                 (= (transport/original-kill (original-socket original))
+                    (: 0 i32)))))))

@@ -1,0 +1,9 @@
+{
+  "python": "python3",
+  "warmup": 2,
+  "runs": 9,
+  "cases": {
+    "Set comprehension": ["python3", "-c", "from catalog import specimens; print(sorted({r[1] for r in specimens()}))"],
+    "Dictionary keys": ["python3", "-c", "from catalog import specimens; print(sorted(dict.fromkeys(r[1] for r in specimens())))"]
+  }
+}

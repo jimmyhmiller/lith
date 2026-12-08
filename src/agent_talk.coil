@@ -1,0 +1,750 @@
+(module lith.agent-talk)
+(import "coil.math" :use [min])
+(import "coil.primitive" :as primitive)
+(import "lith.native" :use *)
+(import "lith.storage" :as store)
+(import "lith.util" :as u)
+
+;;; What an agent and the person have said, kept up to date from what the agent's program
+;;; prints. There is no process or window here: lines come in through heard! and what there
+;;; is to send the agent collects in "out".
+;;;
+;;; A conversation is a dictionary:
+;;;   speaks       claude, codex, acp or text
+;;;   directory, plugins, instructions
+;;;   items        what there is to read, oldest first. Each has a kind: you, said, did, error
+;;;                or note; a text; for did, a detail, an id, a state and a result
+;;;   waiting      what the agent has asked and is waiting to hear, oldest first
+;;;   out          lines to send it
+;;;   held         what the person said that it can't be told yet
+;;;   session      the agent's own name for the conversation
+;;;   ready, busy, stopping
+;;;   dirty        the first item that has changed since someone last looked
+
+(defn with [(d (ptr i8)) (key (ptr i8)) (value (ptr i8))] (-> (ptr i8)) (store/put! d key value) d)
+(defn adding [(a (ptr i8)) (value (ptr i8))] (-> (ptr i8)) (store/add! a value) a)
+
+;;; A dictionary of these keys and values.
+(defn object [& (pairs Code)] (-> Code)
+  (let [(mut form) `(store/dictionary)]
+    (for [i 0 (/ (len pairs) 2)]
+      (set! form `(with ~form ~(get pairs (* 2 i)) ~(get pairs (+ (* 2 i) 1)))))
+    form))
+
+(defn list-of [& (values Code)] (-> Code)
+  (let [(mut form) `(store/array)]
+    (for [i 0 (len values)] (set! form `(adding ~form ~(get values i))))
+    form))
+
+(defn nil? [(value (ptr i8))] (-> bool) (= (primitive/cast i64 value) 0))
+(defn null [] (-> (ptr i8)) (msg (ptr i8) (class c"NSNull") (sel c"null") []))
+(defn or-null [(value (ptr i8))] (-> (ptr i8)) (if (nil? value) (null) value))
+(defn text? [(value (ptr i8))] (-> bool) (store/kind? value c"NSString"))
+(defn is? [(value (ptr i8)) (name (ptr i8))] (-> bool) (and (not (nil? value)) (u/equal? value (ns name))))
+(defn empty? [(text (ptr i8))] (-> bool) (= (msg u64 (trimmed text) (sel c"length") []) (: 0 u64)))
+(defn trimmed [(text (ptr i8))] (-> (ptr i8))
+  (msg (ptr i8) (u/text text) (sel c"stringByTrimmingCharactersInSet:") [(ptr i8)]
+       (msg (ptr i8) (class c"NSCharacterSet") (sel c"whitespaceAndNewlineCharacterSet") [])))
+(defn joined [(texts (ptr i8)) (between (ptr i8))] (-> (ptr i8))
+  (msg (ptr i8) texts (sel c"componentsJoinedByString:") [(ptr i8)] (ns between)))
+(defn forget! [(d (ptr i8)) (key (ptr i8))] (-> void)
+  (msg i64 d (sel c"removeObjectForKey:") [(ptr i8)] (ns key)) (do))
+
+;;; PATH as the person would write it, in DIRECTORY.
+(defn short-path [(path (ptr i8)) (directory (ptr i8))] (-> (ptr i8))
+  (let [inside (if (text? directory) (u/append directory (ns c"/")) (ns c"/dev/null/"))]
+    (if (!= (msg i8 path (sel c"hasPrefix:") [(ptr i8)] inside) (: 0 i8))
+        (msg (ptr i8) path (sel c"substringFromIndex:") [u64] (msg u64 inside (sel c"length") []))
+        (msg (ptr i8) path (sel c"stringByAbbreviatingWithTildeInPath") []))))
+
+;;; A new conversation in DIRECTORY with an agent that SPEAKS this, owned by the caller.
+(defn conversation [(speaks (ptr i8)) (directory (ptr i8)) (plugins (ptr i8)) (instructions (ptr i8))] (-> (ptr i8))
+  (u/retain
+    (object c"speaks" speaks c"directory" directory c"plugins" plugins c"instructions" instructions
+            c"items" (store/array) c"waiting" (store/array) c"out" (store/array) c"held" (store/array)
+            c"asked" (store/dictionary) c"next" (store/number 1.0) c"dirty" (store/number 0.0))))
+
+(defn speaks? [(c (ptr i8)) (name (ptr i8))] (-> bool) (is? (store/get c c"speaks") name))
+(defn items [(c (ptr i8))] (-> (ptr i8)) (store/get c c"items"))
+(defn waiting [(c (ptr i8))] (-> (ptr i8)) (store/get c c"waiting"))
+(defn busy? [(c (ptr i8))] (-> bool) (store/flag? c c"busy"))
+(defn set-flag! [(c (ptr i8)) (key (ptr i8)) (on bool)] (-> void) (store/put! c key (store/flag on)) (do))
+
+;;; ---- what there is to read ---------------------------------------------------------------
+
+(defn touched! [(c (ptr i8)) (index i64)] (-> void)
+  (store/put! c c"dirty" (store/number (min (store/value c c"dirty") (primitive/cast f64 index)))) (do))
+
+(defn add! [(c (ptr i8)) (kind (ptr i8)) (text (ptr i8))] (-> (ptr i8))
+  (let [item (object c"kind" (ns kind) c"text" text)]
+    (store/add! (items c) item)
+    (touched! c (- (store/count (items c)) 1))
+    item))
+
+(defn changed! [(c (ptr i8)) (item (ptr i8))] (-> void)
+  (let [index (msg u64 (items c) (sel c"indexOfObjectIdenticalTo:") [(ptr i8)] item)]
+    (when (< index (msg u64 (items c) (sel c"count") [])) (touched! c (primitive/cast i64 index)))))
+
+;;; The last item with this ID, or nil.
+(defn item-of [(c (ptr i8)) (id (ptr i8))] (-> (ptr i8))
+  (let [all (items c) (mut found) (nil)]
+    (when (not (nil? id))
+      (for [i 0 (store/count all)]
+        (when (u/equal? (or-null (store/get (store/at all i) c"id")) id) (set! found (store/at all i)))))
+    (load found)))
+
+;;; More of what the agent is saying now, which is message ID if it gives them ids.
+(defn say-more! [(c (ptr i8)) (id (ptr i8)) (more (ptr i8))] (-> void)
+  (let [current (if (nil? id) (store/get c c"saying") (item-of c id))
+        item (if (nil? current) (add! c c"said" (ns c"")) current)]
+    (when (nil? current)
+      (if (nil? id) (store/put! c c"saying" item) (store/put! item c"id" id)))
+    (store/put! item c"text" (u/append (store/get item c"text") more))
+    (changed! c item)))
+
+;;; The whole of what the agent was saying.
+(defn say-all! [(c (ptr i8)) (id (ptr i8)) (text (ptr i8))] (-> void)
+  (let [current (if (nil? id) (store/get c c"saying") (item-of c id))]
+    (forget! c c"saying")
+    (cond (and (nil? current) (empty? text)) (do)
+          (nil? current)
+            (let [item (add! c c"said" text)] (when (not (nil? id)) (store/put! item c"id" id) (do)))
+          :else (do (store/put! current c"text" text) (changed! c current)))))
+
+(defn error! [(c (ptr i8)) (text (ptr i8))] (-> void)
+  (let [all (items c) last (store/at all (- (store/count all) 1))]
+    ;; Agents tend to say what went wrong, then end with the same words.
+    (when (not (u/equal? (or-null (store/get last c"text")) text))
+      (add! c c"error" text) (do))))
+
+;;; The agent is doing something: what, as a person would say it, and exactly what.
+(defn doing! [(c (ptr i8)) (id (ptr i8)) (text (ptr i8)) (detail (ptr i8))] (-> void)
+  (let [known (item-of c id) item (if (nil? known) (add! c c"did" text) known)]
+    (store/put! item c"text" text)
+    (store/put! item c"detail" detail)
+    (store/put! item c"id" (or-null id))
+    (when (nil? known) (store/put! item c"state" (ns c"running")) (do))
+    (changed! c item)))
+
+(defn did! [(c (ptr i8)) (id (ptr i8)) (failed bool) (result (ptr i8))] (-> void)
+  (let [item (item-of c id)]
+    (when (is? (store/get item c"kind") c"did")
+      (store/put! item c"state" (ns (if failed c"failed" c"done")))
+      (store/put! item c"result" (u/text result))
+      (changed! c item))))
+
+;;; ---- sending -----------------------------------------------------------------------------
+
+(defn send! [(c (ptr i8)) (message (ptr i8))] (-> void)
+  (let [line (u/json message)]
+    (store/add! (store/get c c"out") (u/append line (ns c"\n")))
+    (release line)
+    (do)))
+
+;;; Ask a JSON-RPC agent for METHOD. NOTE is what to remember until it answers, or nil.
+(defn request! [(c (ptr i8)) (method (ptr i8)) (params (ptr i8)) (note (ptr i8))] (-> void)
+  (let [id (store/get c c"next") asked (object c"method" (ns method))]
+    (when (not (nil? note)) (store/put! asked c"note" note) (do))
+    (store/put! c c"next" (store/number (+ 1.0 (store/value c c"next"))))
+    (msg i64 (store/get c c"asked") (sel c"setObject:forKey:") [(ptr i8) (ptr i8)] asked id)
+    (send! c (object c"jsonrpc" (ns c"2.0") c"id" id c"method" (ns method) c"params" params))))
+
+(defn notify! [(c (ptr i8)) (method (ptr i8)) (params (ptr i8))] (-> void)
+  (send! c (object c"jsonrpc" (ns c"2.0") c"method" (ns method) c"params" params)))
+
+(defn lith [] (-> (ptr i8)) (object c"name" (ns c"lith") c"title" (ns c"Lith") c"version" (ns c"1")))
+
+;;; The agent's program has just been started: what to tell it before anything else.
+(defn hello! [(c (ptr i8))] (-> void)
+  (forget! c c"saying")
+  (forget! c c"turn")
+  (msg i64 (store/get c c"asked") (sel c"removeAllObjects") [])
+  (set-flag! c c"ready" (speaks? c c"claude"))
+  (cond (speaks? c c"codex") (request! c c"initialize" (object c"clientInfo" (lith)) (nil))
+        (speaks? c c"acp")
+          (request! c c"initialize"
+                    (object c"protocolVersion" (store/number 1.0) c"clientInfo" (lith)
+                            c"clientCapabilities"
+                              (object c"fs" (object c"readTextFile" (store/flag false) c"writeTextFile" (store/flag false))
+                                      c"terminal" (store/flag false)))
+                    (nil))
+        :else (do))
+  (tell-held! c))
+
+(defn codex-input [(text (ptr i8))] (-> (ptr i8))
+  (list-of (object c"type" (ns c"text") c"text" text c"text_elements" (store/array))))
+
+;;; The conversation so far, for an agent that has no memory of it, and then TEXT.
+(defn with-history [(c (ptr i8)) (text (ptr i8))] (-> (ptr i8))
+  (let [all (items c) said (store/array)]
+    (for [i 0 (store/count all)]
+      (let [item (store/at all i) you (is? (store/get item c"kind") c"you")]
+        (when (or you (is? (store/get item c"kind") c"said"))
+          (store/add! said (u/append (ns (if you c"Person: " c"You: ")) (store/get item c"text")))
+          (do))))
+    ;; The last of them is TEXT.
+    (msg i64 said (sel c"removeLastObject") [])
+    (if (= (store/count said) 0) text
+        (u/append (u/append (u/append (ns c"This is the conversation so far.\n\n") (joined said c"\n\n"))
+                            (ns c"\n\nNow the person says:\n\n"))
+                  text))))
+
+;;; Tell the agent TEXT now.
+(defn tell! [(c (ptr i8)) (text (ptr i8))] (-> void)
+  (cond (speaks? c c"claude")
+          (send! c (object c"type" (ns c"user")
+                           c"message" (object c"role" (ns c"user")
+                                              c"content" (list-of (object c"type" (ns c"text") c"text" text)))))
+        (and (speaks? c c"codex") (busy? c) (text? (store/get c c"turn")))
+          (request! c c"turn/steer"
+                    (object c"threadId" (store/get c c"session") c"expectedTurnId" (store/get c c"turn") c"input" (codex-input text))
+                    text)
+        (speaks? c c"codex")
+          (let [params (object c"threadId" (store/get c c"session") c"input" (codex-input text))]
+            (when (not (nil? (store/get c c"sandbox")))
+              (store/put! params c"sandboxPolicy" (store/get c c"sandbox")) (do))
+            (request! c c"turn/start" params (nil)))
+        (speaks? c c"acp")
+          (let [fresh (not (store/flag? c c"briefed"))
+                prompt (list-of (object c"type" (ns c"text") c"text" (if fresh (with-history c text) text)))]
+            (when fresh
+              (store/add! prompt (object c"type" (ns c"text") c"text" (store/get c c"instructions")))
+              (set-flag! c c"briefed" true))
+            (request! c c"session/prompt" (object c"sessionId" (store/get c c"session") c"prompt" prompt) (nil)))
+        :else (panic "agent-talk: told something to an agent that isn't listening"))
+  (set-flag! c c"busy" true))
+
+;;; Whether the agent can take something more in now. One speaking ACP takes one thing at a
+;;; time. Codex can't between being told something and saying it has started.
+(defn listening? [(c (ptr i8))] (-> bool)
+  (and (store/flag? c c"ready")
+       (or (not (busy? c)) (speaks? c c"claude")
+           (and (speaks? c c"codex") (text? (store/get c c"turn"))))))
+
+(defn tell-held! [(c (ptr i8))] (-> void)
+  (let [held (store/get c c"held")]
+    (while (and (> (store/count held) 0) (listening? c))
+      (let [text (u/retain (store/at held 0))]
+        (msg i64 held (sel c"removeObjectAtIndex:") [u64] (: 0 u64))
+        (tell! c text)
+        (release text)
+        (do)))))
+
+;;; The person says TEXT.
+(defn say! [(c (ptr i8)) (text (ptr i8))] (-> void)
+  (add! c c"you" text)
+  (forget! c c"saying")
+  (set-flag! c c"stopping" false)
+  (set-flag! c c"unread" false)
+  (store/add! (store/get c c"held") text)
+  (tell-held! c)
+  (set-flag! c c"busy" true))
+
+;;; ---- being asked -------------------------------------------------------------------------
+
+;;; Something the agent is waiting for. CHOICES each have a label and the message to send if
+;;; it is picked, and "refuses" if it turns the agent down.
+(defn asks! [(c (ptr i8)) (id (ptr i8)) (text (ptr i8)) (detail (ptr i8)) (choices (ptr i8))] (-> void)
+  (store/add! (waiting c) (object c"id" id c"text" text c"detail" (u/text detail) c"choices" choices)) (do))
+
+(defn choice [(label (ptr i8)) (answer (ptr i8)) (refuses bool)] (-> (ptr i8))
+  (object c"label" (ns label) c"answer" answer c"refuses" (store/flag refuses)))
+
+;;; QUESTIONS are the agent's own, each a question with options. ANSWER is what to send once
+;;; they are all answered, less the answers.
+(defn asks-questions! [(c (ptr i8)) (id (ptr i8)) (questions (ptr i8)) (answer (ptr i8))] (-> void)
+  (store/add! (waiting c) (object c"id" id c"questions" questions c"answers" (store/array) c"answer" answer)) (do))
+
+(defn no-longer-asks! [(c (ptr i8)) (id (ptr i8))] (-> void)
+  (let [all (waiting c)]
+    (for [k 0 (store/count all)]
+      (let [i (- (store/count all) 1 k)]
+        (when (u/equal? (or-null (store/get (store/at all i) c"id")) (or-null id))
+          (msg i64 all (sel c"removeObjectAtIndex:") [u64] (primitive/cast u64 i)) (do))))))
+
+;;; What the person is being asked now, with "text", "detail", "choices" and, if any of them
+;;; can be picked together, "several". Nil if nothing.
+(defn question [(c (ptr i8))] (-> (ptr i8))
+  (let [first (store/at (waiting c) 0) questions (store/get first c"questions")]
+    (if (nil? questions) first
+        (let [asked (store/at questions (store/count (store/get first c"answers")))]
+          (object c"text" (u/text (store/get asked c"question"))
+                  c"detail" (ns c"")
+                  c"choices" (if (store/kind? (store/get asked c"options") c"NSArray") (store/get asked c"options") (store/array))
+                  c"several" (store/flag (store/flag? asked c"multiSelect"))
+                  c"open" (store/flag true))))))
+
+(defn done-asking! [(c (ptr i8))] (-> void)
+  (msg i64 (waiting c) (sel c"removeObjectAtIndex:") [u64] (: 0 u64)) (do))
+
+(defn answer-questions! [(c (ptr i8)) (asked (ptr i8))] (-> void)
+  (let [questions (store/get asked c"questions") answers (store/get asked c"answers")
+        given (store/dictionary) message (store/get asked c"answer")]
+    (for [i 0 (store/count questions)]
+      (let [q (store/at questions i) answer (store/at answers i)]
+        (if (speaks? c c"codex")
+            (store/put! given (utf8 (store/get q c"id")) (object c"answers" (list-of answer)))
+            (store/put! given (utf8 (u/text (store/get q c"question"))) answer))
+        (do)))
+    (if (speaks? c c"codex")
+        (store/put! (store/get message c"result") c"answers" given)
+        (store/put! (store/get (store/get (store/get message c"response") c"response") c"updatedInput") c"answers" given))
+    (send! c message)))
+
+;;; The person answers what they are being asked with TEXT.
+(defn reply! [(c (ptr i8)) (text (ptr i8))] (-> void)
+  (let [asked (u/retain (store/at (waiting c) 0)) questions (store/get asked c"questions")]
+    (if (not (nil? questions))
+        (do
+          (add! c c"note" (store/get (question c) c"text"))
+          (add! c c"you" text)
+          (forget! c c"saying")
+          (store/add! (store/get asked c"answers") text)
+          (when (= (store/count (store/get asked c"answers")) (store/count questions))
+            (done-asking! c)
+            (answer-questions! c asked)))
+        ;; Not that, but this.
+        (let [choices (store/get asked c"choices") (mut refused) false]
+          (for [i 0 (store/count choices)]
+            (let [one (store/at choices i)]
+              (when (and (not (load refused)) (store/flag? one c"refuses"))
+                (set! refused true)
+                (send! c (store/get one c"answer")))))
+          (when (not (load refused)) (panic "agent-talk: an agent asked something that can't be refused"))
+          (done-asking! c)
+          (say! c text)))
+    (release asked)
+    (do)))
+
+;;; The person picks choice INDEX of what they are being asked.
+(defn pick! [(c (ptr i8)) (index i64)] (-> void)
+  (let [asked (store/at (waiting c) 0) one (store/at (store/get (question c) c"choices") index)]
+    (if (not (nil? (store/get asked c"questions")))
+        (reply! c (u/text (store/get one c"label")))
+        (do
+          (send! c (store/get one c"answer"))
+          (done-asking! c)))))
+
+;;; ---- stopping ----------------------------------------------------------------------------
+
+;;; Ask the agent to stop what it is doing. False if its program has to be ended instead.
+(defn stop! [(c (ptr i8))] (-> bool)
+  (let [all (waiting c)]
+    (set-flag! c c"stopping" true)
+    (msg i64 (store/get c c"held") (sel c"removeAllObjects") [])
+    ;; An agent that speaks ACP waits for an answer even then. The others drop the question.
+    (when (speaks? c c"acp")
+      (for [i 0 (store/count all)]
+        (send! c (object c"jsonrpc" (ns c"2.0") c"id" (store/get (store/at all i) c"id")
+                         c"result" (object c"outcome" (object c"outcome" (ns c"cancelled")))))))
+    (msg i64 all (sel c"removeAllObjects") [])
+    (cond (not (store/flag? c c"ready")) false
+          (speaks? c c"claude")
+            (do (send! c (object c"type" (ns c"control_request") c"request_id" (ns c"lith-stop")
+                                 c"request" (object c"subtype" (ns c"interrupt"))))
+                true)
+          (and (speaks? c c"codex") (text? (store/get c c"turn")))
+            (do (request! c c"turn/interrupt" (object c"threadId" (store/get c c"session") c"turnId" (store/get c c"turn")) (nil))
+                true)
+          (speaks? c c"acp")
+            (do (notify! c c"session/cancel" (object c"sessionId" (store/get c c"session"))) true)
+          :else false)))
+
+;;; The agent has finished what it was doing, with PROBLEM if that is not nil.
+(defn finished! [(c (ptr i8)) (problem (ptr i8))] (-> void)
+  (let [all (items c)]
+    (forget! c c"saying")
+    (forget! c c"turn")
+    (for [i 0 (store/count all)]
+      (when (is? (store/get (store/at all i) c"state") c"running")
+        (store/put! (store/at all i) c"state" (ns c"done"))
+        (touched! c i)))
+    (when (busy? c)
+      (cond (store/flag? c c"stopping") (do (add! c c"note" (ns c"Stopped")) (do))
+            (not (nil? problem)) (error! c problem)
+            :else (do)))
+    (set-flag! c c"unread" (busy? c))
+    (set-flag! c c"busy" false)
+    (set-flag! c c"stopping" false)
+    (tell-held! c)))
+
+;;; The agent's program has ended with STATUS, having printed ERRORS.
+(defn ended! [(c (ptr i8)) (status i64) (errors (ptr i8))] (-> void)
+  (set-flag! c c"ready" false)
+  ;; A session an agent that speaks ACP had went with it.
+  (set-flag! c c"briefed" false)
+  (msg i64 (waiting c) (sel c"removeAllObjects") [])
+  (when (busy? c)
+    (msg i64 (store/get c c"held") (sel c"removeAllObjects") [])
+    (finished! c (cond (and (speaks? c c"text") (= status 0)) (nil)
+                       (not (empty? errors)) (trimmed errors)
+                       (= status 127) (ns c"Its program could not be run.")
+                       :else (indexed-string c"It ended unexpectedly, with status " status c".")))))
+
+;;; ---- Claude ------------------------------------------------------------------------------
+
+;;; Start saying what TOOL is doing with INPUT.
+(defn claude-does! [(c (ptr i8)) (id (ptr i8)) (tool (ptr i8)) (input (ptr i8))] (-> void)
+  (let [what (claude-action c tool input)]
+    (doing! c id (store/get what c"text") (store/get what c"detail"))))
+
+(defn action [(text (ptr i8)) (detail (ptr i8))] (-> (ptr i8)) (object c"text" text c"detail" (u/text detail)))
+
+;;; A tool from an MCP server, which is called mcp__server__tool, as "server: tool".
+(defn tool-name [(tool (ptr i8))] (-> (ptr i8))
+  (let [parts (msg (ptr i8) tool (sel c"componentsSeparatedByString:") [(ptr i8)] (ns c"__"))]
+    (if (and (= (store/count parts) 3) (is? (store/at parts 0) c"mcp"))
+        (u/append (u/append (store/at parts 1) (ns c": ")) (store/at parts 2))
+        tool)))
+
+(defn claude-action [(c (ptr i8)) (tool (ptr i8)) (input (ptr i8))] (-> (ptr i8))
+  (let [described (store/get input c"description")
+        file (store/get input c"file_path")
+        path (if (text? file) (short-path file (store/get c c"directory")) (ns c""))]
+    (cond (is? tool c"Bash") (action (if (text? described) described (ns c"Run")) (store/get input c"command"))
+          (is? tool c"Read") (action (ns c"Read") path)
+          (or (is? tool c"Edit") (is? tool c"MultiEdit")) (action (ns c"Edit") path)
+          (is? tool c"Write") (action (ns c"Write") path)
+          (or (is? tool c"Grep") (is? tool c"Glob")) (action (ns c"Search for") (store/get input c"pattern"))
+          (is? tool c"WebFetch") (action (ns c"Read") (store/get input c"url"))
+          (is? tool c"WebSearch") (action (ns c"Search the web for") (store/get input c"query"))
+          (is? tool c"Skill") (action (ns c"Use skill") (store/get input c"skill"))
+          (text? described) (action described (ns c""))
+          :else (action (tool-name tool) (ns c"")))))
+
+(defn claude-answer [(id (ptr i8)) (response (ptr i8))] (-> (ptr i8))
+  (object c"type" (ns c"control_response")
+          c"response" (object c"subtype" (ns c"success") c"request_id" id c"response" response)))
+
+;;; Those of the changes to its permissions Claude SUGGESTS that are about this request, for
+;;; as long as the conversation lasts. Nil if there are none.
+(defn for-now [(suggested (ptr i8))] (-> (ptr i8))
+  (let [out (store/array) (mut rules) false]
+    (for [i 0 (store/count suggested)]
+      (when (is? (store/get (store/at suggested i) c"type") c"addRules") (set! rules true)))
+    (for [i 0 (store/count suggested)]
+      (let [one (store/at suggested i)]
+        ;; With a rule for this very thing, there is no need to allow every edit as well.
+        (when (not (and (load rules) (is? (store/get one c"type") c"setMode")))
+          (let [kept (msg (ptr i8) (class c"NSMutableDictionary") (sel c"dictionaryWithDictionary:") [(ptr i8)] one)]
+            (store/put! kept c"destination" (ns c"session"))
+            (store/add! out kept)
+            (do)))))
+    (if (> (store/count out) 0) out (nil))))
+
+(defn claude-asks! [(c (ptr i8)) (id (ptr i8)) (request (ptr i8))] (-> void)
+  (let [tool (u/text (store/get request c"tool_name"))
+        input (if (store/kind? (store/get request c"input") c"NSDictionary") (store/get request c"input") (store/dictionary))
+        allowed (object c"behavior" (ns c"allow") c"updatedInput" input)]
+    (if (and (is? tool c"AskUserQuestion") (> (store/count (store/get input c"questions")) 0))
+        (asks-questions! c id (store/get input c"questions") (claude-answer id allowed))
+        (let [what (claude-action c tool input) choices (store/array)
+              kept (for-now (store/get request c"permission_suggestions"))]
+          (store/add! choices (choice c"Allow" (claude-answer id allowed) false))
+          (when (not (nil? kept))
+            (store/add! choices
+              (choice c"Allow in This Conversation"
+                      (claude-answer id (object c"behavior" (ns c"allow") c"updatedInput" input c"updatedPermissions" kept))
+                      false))
+            (do))
+          (store/add! choices
+            (choice c"Don't Allow"
+                    (claude-answer id (object c"behavior" (ns c"deny") c"message" (ns c"The person did not allow this.")))
+                    true))
+          (asks! c id (store/get what c"text")
+                 (if (and (is? tool c"ExitPlanMode") (text? (store/get input c"plan"))) (store/get input c"plan") (store/get what c"detail"))
+                 choices)))))
+
+;;; What a tool's result says, which is text or a list of blocks of it.
+(defn block-text [(content (ptr i8))] (-> (ptr i8))
+  (if (text? content) content
+      (let [texts (store/array)]
+        (for [i 0 (store/count content)]
+          (let [text (store/get (store/at content i) c"text")] (when (text? text) (store/add! texts text) (do))))
+        (joined texts c"\n"))))
+
+(defn claude-heard! [(c (ptr i8)) (m (ptr i8))] (-> void)
+  (let [type (store/get m c"type")
+        event (store/get m c"event")
+        content (store/get (store/get m c"message") c"content")
+        ;; What its own helpers say is for it, not for the person.
+        aside (text? (store/get m c"parent_tool_use_id"))]
+    (when (text? (store/get m c"session_id")) (store/put! c c"session" (store/get m c"session_id")) (do))
+    (cond aside (do)
+          (and (is? type c"system") (is? (store/get m c"subtype") c"init")) (set-flag! c c"busy" true)
+          (is? type c"stream_event")
+            (let [delta (store/get event c"delta")]
+              (when (and (is? (store/get event c"type") c"content_block_delta") (is? (store/get delta c"type") c"text_delta"))
+                (say-more! c (nil) (u/text (store/get delta c"text")))))
+          (is? type c"assistant")
+            (for [i 0 (store/count content)]
+              (let [block (store/at content i) kind (store/get block c"type")]
+                (cond (is? kind c"text") (say-all! c (nil) (u/text (store/get block c"text")))
+                      (and (is? kind c"tool_use") (not (is? (store/get block c"name") c"AskUserQuestion")))
+                        (claude-does! c (store/get block c"id") (u/text (store/get block c"name")) (store/get block c"input"))
+                      :else (do))))
+          (is? type c"user")
+            (for [i 0 (store/count content)]
+              (let [block (store/at content i)]
+                (when (is? (store/get block c"type") c"tool_result")
+                  (did! c (store/get block c"tool_use_id") (store/flag? block c"is_error") (block-text (store/get block c"content"))))))
+          (is? type c"control_request")
+            (let [request (store/get m c"request")]
+              (if (is? (store/get request c"subtype") c"can_use_tool")
+                  (claude-asks! c (store/get m c"request_id") request)
+                  (send! c (object c"type" (ns c"control_response")
+                                   c"response" (object c"subtype" (ns c"error") c"request_id" (or-null (store/get m c"request_id"))
+                                                       c"error" (ns c"Lith does not support this request."))))))
+          (is? type c"control_cancel_request") (no-longer-asks! c (store/get m c"request_id"))
+          (is? type c"result")
+            (let [errors (store/get m c"errors") said (store/get m c"result")]
+              (finished! c (cond (not (store/flag? m c"is_error")) (nil)
+                                 (> (store/count errors) 0) (joined errors c"\n")
+                                 (and (text? said) (not (empty? said))) said
+                                 :else (ns c"It stopped because of an error."))))
+          :else (do))))
+
+;;; ---- JSON-RPC, which Codex and ACP both use ------------------------------------------------
+
+(defn result-for [(id (ptr i8)) (result (ptr i8))] (-> (ptr i8))
+  (object c"jsonrpc" (ns c"2.0") c"id" id c"result" result))
+
+;;; Turn down a request Lith has no way to answer, and say so.
+(defn cannot! [(c (ptr i8)) (m (ptr i8))] (-> void)
+  (send! c (object c"jsonrpc" (ns c"2.0") c"id" (store/get m c"id")
+                   c"error" (object c"code" (store/number -32601.0) c"message" (ns c"Lith does not support this request."))))
+  (add! c c"note" (u/append (ns c"It asked for something Lith can't do: ") (store/get m c"method")))
+  (do))
+
+(defn problem-of [(m (ptr i8))] (-> (ptr i8))
+  (let [message (store/get (store/get m c"error") c"message")]
+    (cond (text? message) message
+          (nil? (store/get m c"error")) (nil)
+          :else (ns c"It refused, without saying why."))))
+
+;;; ---- Codex -------------------------------------------------------------------------------
+
+;;; What Codex may write to, with the plugins folder added where it may write at all. Nil to
+;;; leave it as it is.
+(defn with-plugins [(sandbox (ptr i8)) (plugins (ptr i8))] (-> (ptr i8))
+  (if (not (is? (store/get sandbox c"type") c"workspaceWrite")) (nil)
+      (let [out (msg (ptr i8) (class c"NSMutableDictionary") (sel c"dictionaryWithDictionary:") [(ptr i8)] sandbox)
+            roots (store/array)]
+        (when (store/kind? (store/get sandbox c"writableRoots") c"NSArray")
+          (msg i64 roots (sel c"addObjectsFromArray:") [(ptr i8)] (store/get sandbox c"writableRoots")) (do))
+        (store/add! roots plugins)
+        (store/put! out c"writableRoots" roots)
+        out)))
+
+(defn codex-action [(c (ptr i8)) (item (ptr i8))] (-> (ptr i8))
+  (let [type (store/get item c"type") directory (store/get c c"directory")]
+    (cond (is? type c"commandExecution")
+            (let [parts (store/get item c"commandActions") only (store/get (store/at parts 0) c"command")]
+              ;; The command itself, without the shell Codex runs it in.
+              (action (ns c"Run") (if (and (= (store/count parts) 1) (text? only)) only (store/get item c"command"))))
+          (is? type c"fileChange")
+            (let [changes (store/get item c"changes") paths (store/array)]
+              (for [i 0 (store/count changes)]
+                (let [path (store/get (store/at changes i) c"path")]
+                  (when (text? path) (store/add! paths (short-path path directory)) (do))))
+              (action (ns c"Edit") (joined paths c", ")))
+          (is? type c"mcpToolCall")
+            (action (u/append (u/append (u/text (store/get item c"server")) (ns c": ")) (u/text (store/get item c"tool"))) (ns c""))
+          (is? type c"webSearch") (action (ns c"Search the web for") (store/get item c"query"))
+          (is? type c"imageView") (action (ns c"Look at") (store/get item c"path"))
+          (is? type c"collabAgentToolCall") (action (ns c"Use another agent") (store/get item c"prompt"))
+          :else (nil))))
+
+(defn codex-failed? [(item (ptr i8))] (-> bool)
+  (or (is? (store/get item c"status") c"failed") (is? (store/get item c"status") c"declined")))
+
+;;; Choices for a request that is answered with {"decision": …}.
+(defn codex-choices [(id (ptr i8))] (-> (ptr i8))
+  (list-of (choice c"Allow" (result-for id (object c"decision" (ns c"accept"))) false)
+           (choice c"Allow in This Conversation" (result-for id (object c"decision" (ns c"acceptForSession"))) false)
+           (choice c"Don't Allow" (result-for id (object c"decision" (ns c"decline"))) true)))
+
+;;; What Codex says it wants permission for, or INSTEAD.
+(defn codex-reason [(params (ptr i8)) (instead (ptr i8))] (-> (ptr i8))
+  (let [reason (store/get params c"reason")] (if (and (text? reason) (not (empty? reason))) reason (ns instead))))
+
+(defn codex-asks! [(c (ptr i8)) (m (ptr i8))] (-> void)
+  (let [method (store/get m c"method") id (store/get m c"id") params (store/get m c"params")
+        item (item-of c (store/get params c"itemId"))]
+    (cond (is? method c"item/commandExecution/requestApproval")
+            (asks! c id (codex-reason params c"Run")
+                   (if (text? (store/get item c"detail")) (store/get item c"detail") (store/get params c"command"))
+                   (codex-choices id))
+          (is? method c"item/fileChange/requestApproval")
+            (asks! c id (codex-reason params c"Edit") (store/get item c"detail") (codex-choices id))
+          (is? method c"item/permissions/requestApproval")
+            (let [wanted (u/json (store/get params c"permissions"))
+                  granted (store/get params c"permissions")]
+              (asks! c id (codex-reason params c"Be allowed more") wanted
+                     (list-of (choice c"Allow" (result-for id (object c"permissions" granted c"scope" (ns c"turn"))) false)
+                              (choice c"Allow in This Conversation" (result-for id (object c"permissions" granted c"scope" (ns c"session"))) false)
+                              (choice c"Don't Allow" (result-for id (object c"permissions" (store/dictionary) c"scope" (ns c"turn"))) true)))
+              (release wanted)
+              (do))
+          (and (is? method c"item/tool/requestUserInput") (> (store/count (store/get params c"questions")) 0))
+            (asks-questions! c id (store/get params c"questions") (result-for id (store/dictionary)))
+          ;; An MCP server asking leave to do something. One asking for a form to be filled in
+          ;; is turned down below.
+          (and (is? method c"mcpServer/elicitation/request")
+               (= (msg u64 (store/get (store/get params c"requestedSchema") c"properties") (sel c"count") []) (: 0 u64))
+               (not (text? (store/get params c"url"))))
+            (asks! c id (u/text (store/get params c"message")) (store/get params c"serverName")
+                   (list-of (choice c"Allow" (result-for id (object c"action" (ns c"accept") c"content" (store/dictionary) c"_meta" (null))) false)
+                            (choice c"Don't Allow" (result-for id (object c"action" (ns c"decline") c"content" (null) c"_meta" (null))) true)))
+          :else (cannot! c m))))
+
+(defn codex-answered! [(c (ptr i8)) (asked (ptr i8)) (m (ptr i8))] (-> void)
+  (let [method (store/get asked c"method") result (store/get m c"result") problem (problem-of m)]
+    (cond (is? method c"turn/steer")
+            ;; It had just finished. Tell it again as something new.
+            (when (not (nil? problem))
+              (store/add! (store/get c c"held") (store/get asked c"note"))
+              (tell-held! c))
+          (is? method c"turn/interrupt") (do)
+          (not (nil? problem)) (finished! c problem)
+          (is? method c"initialize")
+            (let [params (object c"cwd" (store/get c c"directory") c"developerInstructions" (store/get c c"instructions"))
+                  session (store/get c c"session")]
+              (notify! c c"initialized" (store/dictionary))
+              (if (text? session)
+                  (do
+                    (store/put! params c"threadId" session)
+                    (store/put! params c"excludeTurns" (store/flag true))
+                    (request! c c"thread/resume" params (nil)))
+                  (request! c c"thread/start" params (nil))))
+          (or (is? method c"thread/start") (is? method c"thread/resume"))
+            (let [sandbox (with-plugins (store/get result c"sandbox") (store/get c c"plugins"))]
+              (store/put! c c"session" (u/text (store/get (store/get result c"thread") c"id")))
+              (if (nil? sandbox) (forget! c c"sandbox") (do (store/put! c c"sandbox" sandbox) (do)))
+              (set-flag! c c"ready" true)
+              ;; It is only busy with what it is about to be told.
+              (set-flag! c c"busy" false)
+              (tell-held! c))
+          :else (do))))
+
+(defn codex-heard! [(c (ptr i8)) (m (ptr i8))] (-> void)
+  (let [method (store/get m c"method") params (store/get m c"params") item (store/get params c"item")
+        ;; Its helpers have threads of their own.
+        ours (u/equal? (or-null (store/get params c"threadId")) (or-null (store/get c c"session")))]
+    (cond (is? method c"serverRequest/resolved") (no-longer-asks! c (store/get params c"requestId"))
+          (not ours) (do)
+          (is? method c"turn/started")
+            (do
+              (store/put! c c"turn" (u/text (store/get (store/get params c"turn") c"id")))
+              (set-flag! c c"busy" true)
+              (tell-held! c))
+          (is? method c"item/agentMessage/delta") (say-more! c (store/get params c"itemId") (u/text (store/get params c"delta")))
+          (or (is? method c"item/started") (is? method c"item/completed"))
+            (let [over (is? method c"item/completed")]
+              (if (is? (store/get item c"type") c"agentMessage")
+                  (when over (say-all! c (store/get item c"id") (u/text (store/get item c"text"))))
+                  (let [what (codex-action c item)]
+                    (when (not (nil? what))
+                      (doing! c (store/get item c"id") (store/get what c"text") (store/get what c"detail"))
+                      (when over
+                        (did! c (store/get item c"id") (codex-failed? item) (store/get item c"aggregatedOutput")))))))
+          (is? method c"turn/completed")
+            (let [turn (store/get params c"turn")]
+              (finished! c (if (is? (store/get turn c"status") c"failed")
+                               (let [problem (problem-of turn)] (if (nil? problem) (ns c"It stopped because of an error.") problem))
+                               (nil))))
+          :else (do))))
+
+;;; ---- ACP ---------------------------------------------------------------------------------
+
+(defn acp-answered! [(c (ptr i8)) (asked (ptr i8)) (m (ptr i8))] (-> void)
+  (let [method (store/get asked c"method") problem (problem-of m)]
+    (cond (not (nil? problem)) (finished! c problem)
+          (is? method c"initialize")
+            (request! c c"session/new" (object c"cwd" (store/get c c"directory") c"mcpServers" (store/array)) (nil))
+          (is? method c"session/new")
+            (do
+              (store/put! c c"session" (u/text (store/get (store/get m c"result") c"sessionId")))
+              (set-flag! c c"ready" true)
+              (set-flag! c c"busy" false)
+              (tell-held! c))
+          (is? method c"session/prompt")
+            (let [why (store/get (store/get m c"result") c"stopReason")]
+              (finished! c (cond (is? why c"refusal") (ns c"It refused to go on.")
+                                 (or (is? why c"max_tokens") (is? why c"max_turn_requests"))
+                                   (ns c"It stopped because it reached its limit. Reply to have it go on.")
+                                 :else (nil))))
+          :else (do))))
+
+(defn acp-asks! [(c (ptr i8)) (m (ptr i8))] (-> void)
+  (let [params (store/get m c"params") options (store/get params c"options") id (store/get m c"id")
+        call (store/get params c"toolCall") item (item-of c (store/get call c"toolCallId"))
+        title (if (text? (store/get call c"title")) (store/get call c"title") (store/get item c"text"))
+        choices (store/array) (mut refusable) false]
+    (if (not (is? (store/get m c"method") c"session/request_permission"))
+        (cannot! c m)
+        (do
+          (for [i 0 (store/count options)]
+            (let [one (store/at options i) kind (u/text (store/get one c"kind"))
+                  refuses (!= (msg i8 kind (sel c"hasPrefix:") [(ptr i8)] (ns c"reject")) (: 0 i8))]
+              (when refuses (set! refusable true))
+              (store/add! choices
+                (choice (utf8 (u/text (store/get one c"name")))
+                        (result-for id (object c"outcome" (object c"outcome" (ns c"selected") c"optionId" (or-null (store/get one c"optionId")))))
+                        refuses))
+              (do)))
+          (when (not (load refusable))
+            (store/add! choices
+              (choice c"Don't Allow" (result-for id (object c"outcome" (object c"outcome" (ns c"cancelled")))) true))
+            (do))
+          (asks! c id (if (empty? title) (ns c"Go on") title) (store/get item c"detail") choices)))))
+
+(defn acp-heard! [(c (ptr i8)) (m (ptr i8))] (-> void)
+  (let [update (store/get (store/get m c"params") c"update") kind (store/get update c"sessionUpdate")
+        status (store/get update c"status") id (store/get update c"toolCallId")]
+    (cond (not (is? (store/get m c"method") c"session/update")) (do)
+          (is? kind c"agent_message_chunk")
+            (let [text (store/get (store/get update c"content") c"text")]
+              (when (text? text) (say-more! c (nil) text)))
+          (or (is? kind c"tool_call") (is? kind c"tool_call_update"))
+            (let [known (item-of c id) title (store/get update c"title")
+                  place (store/get (store/at (store/get update c"locations") 0) c"path")]
+              ;; What it says after this is something new.
+              (forget! c c"saying")
+              (when (or (nil? known) (text? title) (text? place))
+                (doing! c id
+                        (cond (text? title) title (nil? known) (ns c"Use a tool") :else (store/get known c"text"))
+                        (cond (text? place) (short-path place (store/get c c"directory"))
+                              (nil? known) (ns c"")
+                              :else (store/get known c"detail"))))
+              (when (or (is? status c"completed") (is? status c"failed"))
+                (did! c id (is? status c"failed") (ns c""))))
+          :else (do))))
+
+;;; ---- hearing -----------------------------------------------------------------------------
+
+;;; The agent printed LINE. Anything that isn't a message is for someone else: a shell's
+;;; greeting, or a program's log.
+(defn heard! [(c (ptr i8)) (line (ptr i8))] (-> void)
+  (let [m (u/parse line)]
+    (when (store/kind? m c"NSDictionary")
+      (if (speaks? c c"claude")
+          (claude-heard! c m)
+          (let [codex (speaks? c c"codex") id (store/get m c"id") asked (store/get c c"asked")]
+            (cond (and (text? (store/get m c"method")) (not (nil? id))) (if codex (codex-asks! c m) (acp-asks! c m))
+                  (text? (store/get m c"method")) (if codex (codex-heard! c m) (acp-heard! c m))
+                  (not (nil? id))
+                    (let [about (u/retain (msg (ptr i8) asked (sel c"objectForKey:") [(ptr i8)] id))]
+                      (when (not (nil? about))
+                        (msg i64 asked (sel c"removeObjectForKey:") [(ptr i8)] id)
+                        (if codex (codex-answered! c about m) (acp-answered! c about m))
+                        (release about)
+                        (do)))
+                  :else (do)))))))
+
+;;; An agent that only prints its answer printed TEXT. Colours are for terminals.
+(defn printed! [(c (ptr i8)) (text (ptr i8))] (-> void)
+  (say-more! c (nil)
+    (msg (ptr i8) text (sel c"stringByReplacingOccurrencesOfString:withString:options:range:")
+         [(ptr i8) (ptr i8) u64 Range] (ns c"\\x1b\\[[0-9;?]*[A-Za-z]") (ns c"") (: 1024 u64)
+         (Range :location (: 0 u64) :length (msg u64 text (sel c"length") [])))))

@@ -1,0 +1,531 @@
+(module lith.speech)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.math" :use [min max])
+(import "lith.native" :use *)
+(import "lith.util" :as u)
+(import "lith.storage" :as store)
+(import "lith.terminal" :as terminal)
+(import "lith.speech-engine" :as engine)
+(import "lith.speech-server" :as server)
+(import "lith.speech-talk" :as talk)
+(import "lith.speech-indicator" :as indicator)
+
+;;; Dictation into whatever has the keyboard: a terminal, a text field or a web page. It
+;;; goes in as an input method's text does, so the words being spoken show underlined in
+;;; place, and become ordinary text when the phrase ends.
+;;;
+;;; It runs until it is stopped, by ⌘⇧T or Escape. Return doesn't end it. Return, or any
+;;; key that would act on the words, waits the fraction of a second it takes for what was
+;;; said before it to settle, then goes through, and listening carries on. When the
+;;; keyboard moves, so do the words. While Lith is in the background the microphone is off.
+
+(extern free :cc (cc/C) [(ptr i8)] (-> void))
+(extern strdup :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+(extern dlsym :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+(const IDLE 0)
+;;; Waiting for macOS to be told Lith may use the microphone.
+(const ASKING 1)
+(const LISTENING 2)
+;;; Stopped, with the last words still to come.
+(const FINISHING 3)
+
+(const MESSAGE-SECONDS 6.0)
+
+;;; How long a key waits for words. Past this they settle as they were last shown.
+(const LONGEST-HOLD 5.0)
+;;; How long it waits for the model to load, which takes about 9 s the first time after a
+;;; restart.
+(const LONGEST-LOAD 20.0)
+
+;;; Keys are loud up close, and a model asked what a click said will answer.
+(const KEY-MUTE 0.15)
+
+;;; What the keyboard last put before the insertion point, as far as Lith knows.
+(const UNKNOWN 0)
+(const WORD 1)
+
+(defstruct State
+  [(wake (ptr i8))
+   (phase i64)
+   (talk (ptr talk/Talk))
+   (ready bool)
+   (paused bool)
+   ;; Where words go: an NSTextInputClient, retained, and for a field's shared editor the
+   ;; field it is editing. Both nil when nothing that takes text has the keyboard.
+   (target (ptr i8))
+   (edited (ptr i8))
+   (before i64)
+   ;; The words of the phrase being spoken, or nil.
+   (preview (ptr i8))
+   ;; Settled words that had nowhere to go.
+   (homeless (ptr i8))
+   ;; After this mark, what settles is wanted again. 0 when it is wanted now.
+   (ignore-until i64)
+   ;; Events waiting for a mark, each a dictionary.
+   (held (ptr i8))
+   (held-since f64)
+   (released-through f64)
+   ;; Set from other threads.
+   (permission i64)
+   (installed i64)
+   (installing bool)
+   (message (ptr i8))
+   (message-until f64)
+   (drawn (ptr i8))])
+
+(defn state [] (-> (ptr State)) (p/alloc-static State))
+
+(defn nil? [(object (ptr i8))] (-> bool) (= (p/cast i64 object) 0))
+
+;;; WAKE ends the main loop's wait for an event, and is called from other threads.
+(defn setup! [(wake (ptr i8))] (-> void)
+  (let [s (state)]
+    (set! (.wake s) wake)
+    (set! (.held s) (new c"NSMutableArray"))))
+
+(defn active? [] (-> bool) (>= (.phase (state)) LISTENING))
+
+(defn listening? [] (-> bool) (= (.phase (state)) LISTENING))
+
+(defn keep! [(cell (ptr (ptr i8))) (object (ptr i8))] (-> void)
+  (u/retain object) (release (load cell)) (set! cell object) (do))
+
+(defn say! [(text (ptr i8))] (-> void)
+  (keep! (mut (.message (state))) text)
+  (set! (.message-until (state)) (+ (CACurrentMediaTime) MESSAGE-SECONDS)))
+
+;;; ---- where words go -------------------------------------------------------------------
+
+(defstruct Target [(client (ptr i8)) (edited (ptr i8))])
+
+(defn no-target [] (-> Target) (Target :client (nil) :edited (nil)))
+
+(defn kind-of? [(object (ptr i8)) (name (ptr i8))] (-> bool) (store/kind? object name))
+
+(defn live-terminal? [(view (ptr i8))] (-> bool)
+  (let [t (terminal/terminal view)]
+    (and (!= (p/cast i64 t) 0) (not (nil? (.surface t))))))
+
+;;; What in WINDOW would receive typing. A web page has an input context only while
+;;; something editable in it has the focus.
+(defn target-in [(window (ptr i8))] (-> Target)
+  (let [responder (if (nil? window) (nil) (msg (ptr i8) window (sel c"firstResponder") []))]
+    (cond (nil? responder) (no-target)
+          (kind-of? responder c"NSTextView")
+            (if (= (msg i8 responder (sel c"isEditable") []) (: 0 i8))
+                (no-target)
+                (Target :client responder
+                        :edited (if (!= (msg i8 responder (sel c"isFieldEditor") []) (: 0 i8))
+                                    (msg (ptr i8) responder (sel c"delegate") [])
+                                    (nil))))
+          (kind-of? responder c"WKWebView")
+            (if (nil? (msg (ptr i8) responder (sel c"inputContext") []))
+                (no-target)
+                (Target :client responder :edited (nil)))
+          (live-terminal? responder) (Target :client responder :edited (nil))
+          :else (no-target))))
+
+(defn app [] (-> (ptr i8)) (msg (ptr i8) (class c"NSApplication") (sel c"sharedApplication") []))
+
+(defn app-active? [] (-> bool) (!= (msg i8 (app) (sel c"isActive") []) (: 0 i8)))
+
+(defn keyboard-target [] (-> Target)
+  (target-in (msg (ptr i8) (app) (sel c"keyWindow") [])))
+
+(defn somewhere-to-type? [] (-> bool) (not (nil? (.client (keyboard-target)))))
+
+;;; NSNotFound: at the insertion point, or in place of the underlined text.
+(defn here [] (-> Range) (Range :location (: 9223372036854775807 u64) :length (: 0 u64)))
+
+(defn underline! [(client (ptr i8)) (text (ptr i8))] (-> void)
+  (msg i64 client (sel c"setMarkedText:selectedRange:replacementRange:") [(ptr i8) Range Range]
+       text (Range :location (msg u64 text (sel c"length") []) :length (: 0 u64)) (here))
+  (do))
+
+(defn insert! [(client (ptr i8)) (text (ptr i8))] (-> void)
+  (msg i64 client (sel c"insertText:replacementRange:") [(ptr i8) Range] text (here)) (do))
+
+(defn space-at? [(text (ptr i8)) (at u64)] (-> bool)
+  (!= (msg i8 (msg (ptr i8) (class c"NSCharacterSet") (sel c"whitespaceAndNewlineCharacterSet") [])
+           (sel c"characterIsMember:") [u16] (msg u16 text (sel c"characterAtIndex:") [u64] at))
+      (: 0 i8)))
+
+;;; Whether words going in now need a space first. A text view can be asked what is there.
+(defn needs-space? [] (-> bool)
+  (let [s (state) client (.target s)]
+    (if (and (not (nil? client)) (kind-of? client c"NSTextView"))
+        (let [marked (!= (msg i8 client (sel c"hasMarkedText") []) (: 0 i8))
+              at (.location (if marked (msg Range client (sel c"markedRange") [])
+                                       (msg Range client (sel c"selectedRange") [])))]
+          (and (> at (: 0 u64))
+               (not (space-at? (msg (ptr i8) client (sel c"string") []) (- at (: 1 u64))))))
+        (= (.before s) WORD))))
+
+(defn spaced [(text (ptr i8))] (-> (ptr i8))
+  (if (needs-space?) (u/append (ns c" ") text) text))
+
+(defn show-preview! [(text (ptr i8))] (-> void)
+  (let [s (state)]
+    (keep! (mut (.preview s)) text)
+    (when (not (nil? (.target s))) (underline! (.target s) (spaced text)))))
+
+;;; Put in words that won't change again.
+(defn settle! [(text (ptr i8))] (-> void)
+  (let [s (state)
+        empty (= (msg u64 text (sel c"length") []) (: 0 u64))
+        showing (not (nil? (.preview s)))]
+    (cond (nil? (.target s))
+            (when (not empty)
+              (keep! (mut (.homeless s))
+                     (if (nil? (.homeless s)) text (u/append (u/append (.homeless s) (ns c" ")) text))))
+          (not empty) (do (insert! (.target s) (spaced text)) (set! (.before s) WORD))
+          showing (underline! (.target s) (ns c""))
+          :else (do))
+    (keep! (mut (.preview s)) (nil))))
+
+;;; Settle the preview as it stands, and ignore what comes of the rest of its phrase.
+(defn settle-preview! [] (-> void)
+  (let [s (state)]
+    (when (not (nil? (.preview s)))
+      (settle! (.preview s))
+      (set! (.ignore-until s) (talk/ask-mark! (.talk s))))))
+
+;;; The keyboard has moved. A field or a page that loses it keeps the underlined words as
+;;; they are. A terminal doesn't, so they are put in.
+(defn retarget! [(to Target)] (-> void)
+  (let [s (state)]
+    (when (not (nil? (.preview s)))
+      (cond (nil? (.target s)) (do)
+            (live-terminal? (.target s)) (settle-preview!)
+            :else
+              (do
+                (keep! (mut (.preview s)) (nil))
+                (set! (.ignore-until s) (talk/ask-mark! (.talk s))))))
+    (keep! (mut (.target s)) (.client to))
+    (keep! (mut (.edited s)) (.edited to))
+    (set! (.before s) UNKNOWN)
+    (when (and (not (nil? (.client to))) (not (nil? (.homeless s))))
+      (let [words (u/retain (.homeless s))]
+        (keep! (mut (.homeless s)) (nil))
+        (insert! (.client to) (spaced words))
+        (set! (.before s) WORD)
+        (release words)))
+    (when (and (not (nil? (.client to))) (not (nil? (.preview s))))
+      (underline! (.client to) (spaced (.preview s))))))
+
+(defn follow-keyboard! [] (-> void)
+  (let [s (state)
+        window (msg (ptr i8) (app) (sel c"keyWindow") [])]
+    ;; No window has the keyboard while Lith is in the background or a menu is open.
+    (when (not (nil? window))
+      (let [to (target-in window)]
+        (when (or (!= (p/cast i64 (.client to)) (p/cast i64 (.target s)))
+                  (!= (p/cast i64 (.edited to)) (p/cast i64 (.edited s))))
+          (retarget! to))))))
+
+;;; ---- keys that wait for words ---------------------------------------------------------
+
+(const KEY-DOWN 10)
+(const KEY-UP 11)
+
+(defn press? [(kind i64)] (-> bool) (or (= kind KEY-DOWN) (= kind 1) (= kind 3)))
+
+;;; The rest of something already held: buttons coming up, drags, keys coming up.
+(defn follow-up? [(kind i64)] (-> bool)
+  (or (= kind KEY-UP) (= kind 2) (= kind 4) (= kind 6) (= kind 7)))
+
+;;; Whether a press has to wait. Typing, clicks and ⌘ commands wait only for words that
+;;; can be seen. Anything else, above all Return, also waits for words too fresh to show.
+(defn must-wait? [(typing bool) (showing bool) (unsettled bool)] (-> bool)
+  (or showing (and unsettled (not typing))))
+
+;;; A key that types a character, as opposed to Return, Delete, an arrow or ⌃C.
+(defn character-key? [(text (ptr i8)) (modifiers u64)] (-> bool)
+  (and (> (msg u64 text (sel c"length") []) (: 0 u64))
+       (= (& modifiers 262144) 0)
+       (let [c (msg u16 text (sel c"characterAtIndex:") [u64] (: 0 u64))]
+         (and (>= c (: 32 u16)) (!= c (: 127 u16)) (or (< c (: 63232 u16)) (> c (: 63743 u16)))))))
+
+(defn characters [(event (ptr i8))] (-> (ptr i8)) (u/text (msg (ptr i8) event (sel c"characters") [])))
+
+(defn timestamp [(event (ptr i8))] (-> f64) (msg f64 event (sel c"timestamp") []))
+
+(defn hold! [(event (ptr i8)) (kind i64)] (-> void)
+  (let [s (state)
+        d (store/dictionary)
+        n (store/count (.held s))]
+    (when (= n 0) (set! (.held-since s) (CACurrentMediaTime)))
+    (store/put! d c"event" event)
+    (store/put! d c"mark"
+                (if (or (press? kind) (= n 0))
+                    (store/number (p/cast f64 (talk/ask-mark! (.talk s))))
+                    (store/get (store/at (.held s) (- n 1)) c"mark")))
+    (store/add! (.held s) d)
+    (do)))
+
+;;; Let through the events waiting for MARK or an earlier one. They go back to the front of
+;;; the app's queue, where code that tracks the mouse looks for the rest of a click.
+(defn release-held! [(mark i64)] (-> void)
+  (let [s (state)
+        ready (store/array)]
+    (while (and (> (store/count (.held s)) 0)
+                (<= (p/cast i64 (store/value (store/at (.held s) 0) c"mark")) mark))
+      (let [event (store/get (store/at (.held s) 0) c"event")]
+        (store/add! ready event)
+        (set! (.released-through s) (timestamp event))
+        (msg i64 (.held s) (sel c"removeObjectAtIndex:") [u64] (: 0 u64))
+        (do)))
+    (let [n (store/count ready)]
+      (for [k 0 n]
+        (msg i64 (app) (sel c"postEvent:atStart:") [(ptr i8) i8] (store/at ready (- n 1 k)) (: 1 i8))
+        (do)))
+    (set! (.held-since s) (CACurrentMediaTime))))
+
+(defn release-all-held! [] (-> void) (release-held! (* 2 talk/LAST-MARK)))
+
+;;; Note what a key or click does to where the next words go.
+(defn passed! [(event (ptr i8)) (kind i64)] (-> void)
+  (let [s (state)]
+    (cond (= kind KEY-DOWN)
+            (let [text (characters event)
+                  modifiers (msg u64 event (sel c"modifierFlags") [])]
+              (cond (!= (& modifiers 1048576) 0) (do)
+                    (and (character-key? text modifiers) (not (space-at? text (: 0 u64))))
+                      (set! (.before s) WORD)
+                    :else (set! (.before s) UNKNOWN)))
+          (or (= kind 1) (= kind 3)) (set! (.before s) UNKNOWN)
+          :else (do))))
+
+;;; See EVENT before anything else does. True if it has been dealt with, or is waiting.
+;;; IN-PALETTE says the palette has the keyboard, where Escape means never mind.
+(defn event! [(event (ptr i8)) (in-palette bool)] (-> bool)
+  (let [s (state)
+        kind (msg i64 event (sel c"type") [])]
+    (cond (not (active?)) false
+          (not (or (press? kind) (follow-up? kind))) false
+          (<= (timestamp event) (.released-through s)) (do (passed! event kind) false)
+          (and (= kind KEY-DOWN) (listening?)
+               (= (msg u16 event (sel c"keyCode") []) (: 53 u16))
+               (= (& (msg u64 event (sel c"modifierFlags") []) 1966080) 0))
+            (if in-palette (do (cancel!) false) (do (stop!) true))
+          ;; Escape again, rather than wait for the last words.
+          (and (= kind KEY-DOWN) (= (.phase s) FINISHING) (> (store/count (.held s)) 0)
+               (= (msg u16 event (sel c"keyCode") []) (: 53 u16)))
+            (do (settle-preview!) (cancel!) true)
+          (follow-up? kind)
+            (if (= (store/count (.held s)) 0) false (do (hold! event kind) true))
+          :else
+            (let [modifiers (msg u64 event (sel c"modifierFlags") [])
+                  typing (or (!= kind KEY-DOWN) (!= (& modifiers 1048576) 0)
+                             (character-key? (characters event) modifiers))
+                    showing (not (nil? (.preview s)))
+                    unsettled (talk/unsettled? (.talk s))]
+              ;; Not while someone is speaking, whose words are worth more than a click costs.
+              (when (and (= kind KEY-DOWN) (not unsettled)) (talk/mute! (.talk s) KEY-MUTE))
+              (if (or (> (store/count (.held s)) 0)
+                      (must-wait? typing showing unsettled))
+                  (do (hold! event kind) true)
+                  (do (passed! event kind) false))))))
+
+;;; ---- starting and stopping --------------------------------------------------------------
+
+(defstruct BlockDescriptor [(reserved u64) (size u64) (signature (ptr i8))])
+(defstruct Block
+  [(isa (ptr i8)) (flags i32) (reserved i32) (invoke (ptr i8)) (descriptor (ptr BlockDescriptor))])
+
+(defn wake! [] (-> void)
+  (p/call-ptr (p/cast (fnptr (cc/C) [] void) (.wake (state)))))
+
+;;; Called on a thread of AVFoundation's choosing.
+(defn permission-answered [(block (ptr i8)) (granted i8)] (-> void)
+  (set! (.permission (state)) (if (!= granted (: 0 i8)) 1 2))
+  (wake!))
+
+(defn ask-permission! [] (-> void)
+  (let [descriptor (p/alloc-static BlockDescriptor)
+        block (p/alloc-static Block)]
+    (set! descriptor (BlockDescriptor :reserved 0 :size (p/cast u64 (sizeof Block)) :signature c"v@?c"))
+    (set! block
+          (Block :isa (dlsym (p/cast (ptr i8) -2) c"_NSConcreteGlobalBlock") :flags 1342177280 :reserved 0
+                 :invoke (p/cast (ptr i8) (fnptr-of permission-answered)) :descriptor descriptor))
+    (set! (.permission (state)) 0)
+    (set! (.phase (state)) ASKING)
+    (msg i64 (class c"AVCaptureDevice") (sel c"requestAccessForMediaType:completionHandler:")
+         [(ptr i8) (ptr i8)] (ns c"soun") (p/cast (ptr i8) block))
+    (do)))
+
+(defn installer-main [(argument (ptr i8))] (-> (ptr i8))
+  (set! (.installed (state)) (if (server/install-phonon!) 1 2))
+  (wake!)
+  (p/cast (ptr i8) 0))
+
+(export-c [permission-answered :as "lith_speech_permission"] [installer-main :as "lith_speech_installer"])
+
+(defn install! [] (-> void)
+  (let [s (state)]
+    (when (not (.installing s))
+      (set! (.installed s) 0)
+      (if (talk/start-thread! (p/cast (ptr i8) (fnptr-of installer-main)) (nil))
+          (set! (.installing s) true)
+          (say! (ns c"Couldn't start installing speech."))))))
+
+(defn begin! [] (-> void)
+  (let [s (state) t (talk/begin! (.wake s))]
+    (if (= (p/cast i64 t) 0)
+        (do (set! (.phase s) IDLE) (say! (ns c"Couldn't start dictation.")))
+        (do
+          (set! (.talk s) t)
+          (set! (.phase s) LISTENING)
+          (set! (.ready s) false)
+          (set! (.paused s) false)
+          (set! (.ignore-until s) 0)
+          (set! (.message-until s) 0.0)
+          (follow-keyboard!)))))
+
+(defn start! [] (-> void)
+  (let [status (msg i64 (class c"AVCaptureDevice") (sel c"authorizationStatusForMediaType:") [(ptr i8)] (ns c"soun"))]
+    (cond (not (server/installed?)) (install!)
+          (= status 0) (ask-permission!)
+          (!= status 3)
+            (say! (ns c"Lith isn't allowed to use the microphone. Turn it on in System Settings → Privacy & Security → Microphone."))
+          :else (begin!))))
+
+;;; Stop listening. What was said still lands.
+(defn stop! [] (-> void)
+  (when (listening?)
+    (set! (.phase (state)) FINISHING)
+    (talk/finish! (.talk (state)))))
+
+(defn forget! [] (-> void)
+  (let [s (state)]
+    (set! (.phase s) IDLE)
+    (set! (.talk s) (p/cast (ptr talk/Talk) 0))
+    (keep! (mut (.preview s)) (nil))
+    (keep! (mut (.homeless s)) (nil))
+    (keep! (mut (.target s)) (nil))
+    (keep! (mut (.edited s)) (nil))
+    (release-all-held!)))
+
+;;; Stop now, taking back words that haven't settled.
+(defn cancel! [] (-> void)
+  (let [s (state)]
+    (when (active?)
+      (when (and (not (nil? (.preview s))) (not (nil? (.target s)))) (underline! (.target s) (ns c"")))
+      (talk/abandon! (.talk s))
+      (forget!))))
+
+(defn toggle! [] (-> void)
+  (let [phase (.phase (state))]
+    (cond (= phase IDLE) (start!)
+          (= phase LISTENING) (stop!)
+          (= phase FINISHING) (do (settle-preview!) (cancel!))
+          :else (do))))
+
+(defn finished! [(problem (ptr i8))] (-> void)
+  (let [s (state)
+        silent (< (.loudest (talk/level (.talk s))) (: 0.05 f32))
+        heard (.count (talk/level (.talk s)))]
+    (when (not (nil? problem)) (settle-preview!) (say! problem))
+    (when (and (nil? problem) silent (> heard 20))
+      (say! (ns c"The microphone is silent. Check System Settings → Sound.")))
+    (when (and (nil? problem) (not (nil? (.homeless s))))
+      ;; Nothing took the words, so leave them where they can be pasted from.
+      (let [board (msg (ptr i8) (class c"NSPasteboard") (sel c"generalPasteboard") [])]
+        (msg i64 board (sel c"clearContents") [])
+        (msg i8 board (sel c"setString:forType:") [(ptr i8) (ptr i8)] (.homeless s) (ns c"public.utf8-plain-text"))
+        (say! (ns c"Copied what you said."))))
+    (talk/abandon! (.talk s))
+    (forget!)))
+
+;;; ---- the main loop -----------------------------------------------------------------------
+
+(defn heard! [(heard engine/Heard)] (-> void)
+  (let [s (state)
+        kind (.kind heard)
+        text (if (= (p/cast i64 (.text heard)) 0) (ns c"") (u/text (ns (.text heard))))
+        wanted (= (.ignore-until s) 0)]
+    (free (.text heard))
+    (cond (= kind talk/READY)
+            (do (set! (.ready s) true) (set! (.held-since s) (CACurrentMediaTime)))
+          (and (= kind engine/PREVIEW) wanted) (show-preview! text)
+          (and (= kind engine/SETTLED) wanted) (settle! text)
+          (= kind engine/MARK)
+            (do
+              (when (>= (.mark heard) (.ignore-until s)) (set! (.ignore-until s) 0))
+              (release-held! (.mark heard)))
+          (= kind engine/FAILED) (finished! text)
+          (= kind talk/ENDED) (finished! (nil))
+          :else (do))))
+
+;;; The microphone is off while another app is in front.
+(defn mind-background! [] (-> void)
+  (let [s (state) away (not (app-active?))]
+    (when (and (listening?) (!= away (.paused s)))
+      (set! (.paused s) away)
+      (when away (talk/ask-mark! (.talk s)) (do))
+      (talk/open! (.talk s) (not away)))))
+
+(defn draw! [(root (ptr i8)) (canvas Rect)] (-> void)
+  (let [s (state)
+        unplaced (and (active?) (nil? (.target s)))
+        said (if (nil? (.homeless s))
+                 (.preview s)
+                 (if (nil? (.preview s)) (.homeless s) (u/append (u/append (.homeless s) (ns c" ")) (.preview s))))
+        messaging (> (.message-until s) (CACurrentMediaTime))
+        bars (and (listening?) (not (.paused s)))
+        words (and unplaced (not (nil? said)))
+        text (cond (active?)
+                     (cond (.paused s) (ns c"Dictation is paused")
+                           words said
+                           (= (.phase s) FINISHING) (ns c"Finishing…")
+                           (and (not (.ready s)) (> (store/count (.held s)) 0))
+                             (ns c"Getting ready. Keys are waiting for your words.")
+                           (not (.ready s)) (ns c"Getting ready. You can start talking.")
+                           unplaced (ns c"Click where your words should go")
+                           :else (ns c"Listening"))
+                   messaging (.message s)
+                   (= (.phase s) ASKING) (ns c"Allow Lith to use the microphone")
+                   (.installing s) (ns c"Installing speech. This happens once and takes a minute or two.")
+                   :else (nil))
+        hint (if bars (ns c"esc to stop") (ns c""))]
+    (if (nil? text)
+        (do (when (not (nil? (.drawn s))) (indicator/hide!)) (keep! (mut (.drawn s)) (nil)))
+        ;; Everything that decides how it looks, so it is only laid out when that changes.
+        (let [key (u/append (u/append text hint)
+                            (indexed-string (if words c" w" c" ") (p/cast i64 (+ (* (+ (.x canvas) (.w canvas)) 10000.0) (.h canvas))) c""))]
+          (when (or (nil? (.drawn s)) (not (u/equal? key (.drawn s))))
+            (indicator/show! root canvas text hint bars words)
+            (keep! (mut (.drawn s)) key))
+          (when bars
+            (let [l (talk/level (.talk s))] (indicator/level! (p/cast f64 (.now l)) (.count l))))))))
+
+;;; Draw again at the next pump, as after a change of theme.
+(defn redraw! [] (-> void) (keep! (mut (.drawn (state))) (nil)))
+
+;;; Run once each time round the main loop. CANVAS is where in ROOT the canvas is.
+(defn pump! [(root (ptr i8)) (canvas Rect)] (-> void)
+  (let [s (state)]
+    (when (and (= (.phase s) ASKING) (!= (.permission s) 0))
+      (if (= (.permission s) 1)
+          (begin!)
+          (do (set! (.phase s) IDLE) (say! (ns c"Dictation needs the microphone. You can allow it in System Settings → Privacy & Security.")))))
+    (when (and (.installing s) (!= (.installed s) 0))
+      (set! (.installing s) false)
+      (say! (if (= (.installed s) 1) (ns c"Speech is installed. Press ⌘⇧T and talk.") (ns (server/last-error)))))
+    (when (active?)
+      (mind-background!)
+      (follow-keyboard!)
+      (let [(mut heard) (talk/collect! (.talk s))]
+        (while (and (active?) (!= (.kind heard) engine/NOTHING))
+          (heard! (load heard))
+          (set! heard (if (active?) (talk/collect! (.talk s)) (engine/heard engine/NOTHING (nil) 0)))))
+      (when (and (active?) (> (store/count (.held s)) 0)
+                 (> (- (CACurrentMediaTime) (.held-since s)) (if (.ready s) LONGEST-HOLD LONGEST-LOAD)))
+        (settle-preview!)
+        (release-all-held!)))
+    (draw! root canvas)))
+
+;;; Before Lith quits.
+(defn dispose! [] (-> void) (cancel!))

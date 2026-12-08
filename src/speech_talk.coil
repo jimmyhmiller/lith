@@ -1,0 +1,420 @@
+(module lith.speech-talk)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "lith.speech-engine" :as engine)
+(import "lith.speech-server" :as server)
+
+;;; One stretch of dictation, off the main thread: a thread that looks after the
+;;; microphone, which can take seconds to open when it is a Bluetooth headset, and one that
+;;; turns what it hears into words. The main thread only ever asks for things and collects
+;;; what was heard, so nothing here can hold the app up.
+
+(extern malloc :cc (cc/C) [u64] (-> (ptr i8)))
+(extern free :cc (cc/C) [(ptr i8)] (-> void))
+(extern strdup :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+(extern memset :cc (cc/C) [(ptr i8) i32 u64] (-> (ptr i8)))
+(extern CACurrentMediaTime :cc (cc/C) [] (-> f64))
+(extern pthread_create :cc (cc/C) [(ptr u64) (ptr i8) (ptr i8) (ptr i8)] (-> i32))
+(extern pthread_detach :cc (cc/C) [u64] (-> i32))
+(extern pthread_mutex_init :cc (cc/C) [(ptr i8) (ptr i8)] (-> i32))
+(extern pthread_mutex_destroy :cc (cc/C) [(ptr i8)] (-> i32))
+(extern pthread_mutex_lock :cc (cc/C) [(ptr i8)] (-> i32))
+(extern pthread_mutex_unlock :cc (cc/C) [(ptr i8)] (-> i32))
+(extern pthread_cond_init :cc (cc/C) [(ptr i8) (ptr i8)] (-> i32))
+(extern pthread_cond_destroy :cc (cc/C) [(ptr i8)] (-> i32))
+(extern pthread_cond_wait :cc (cc/C) [(ptr i8) (ptr i8)] (-> i32))
+(extern pthread_cond_timedwait_relative_np :cc (cc/C) [(ptr i8) (ptr i8) (ptr i8)] (-> i32))
+(extern pthread_cond_broadcast :cc (cc/C) [(ptr i8)] (-> i32))
+
+(defstruct AudioFormat
+  [(sample-rate f64)
+   (format-id u32)
+   (flags u32)
+   (bytes-per-packet u32)
+   (frames-per-packet u32)
+   (bytes-per-frame u32)
+   (channels u32)
+   (bits u32)
+   (reserved u32)])
+
+(static-assert (= (sizeof AudioFormat) 40) "AudioStreamBasicDescription ABI size")
+
+(extern AudioQueueNewInput :cc (cc/C)
+        [(ptr AudioFormat) (ptr i8) (ptr i8) (ptr i8) (ptr i8) u32 (ptr (ptr i8))] (-> i32))
+(extern AudioQueueAllocateBuffer :cc (cc/C) [(ptr i8) u32 (ptr (ptr i8))] (-> i32))
+(extern AudioQueueEnqueueBuffer :cc (cc/C) [(ptr i8) (ptr i8) u32 (ptr i8)] (-> i32))
+(extern AudioQueueStart :cc (cc/C) [(ptr i8) (ptr i8)] (-> i32))
+(extern AudioQueueStop :cc (cc/C) [(ptr i8) u8] (-> i32))
+(extern AudioQueueDispose :cc (cc/C) [(ptr i8) u8] (-> i32))
+
+(const LINEAR-PCM 1819304813)
+;;; kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked
+(const FLOAT-PACKED 9)
+;;; 50 ms of 32-bit samples, which is also how often the level moves.
+(const BUFFER-BYTES 3200)
+;;; AudioQueueBuffer: mAudioData at 8, mAudioDataByteSize at 16.
+(const BUFFER-DATA 8)
+(const BUFFER-SIZE 16)
+
+;;; A microphone silent this long has gone, as when a headset is switched off.
+(const LOST-SECONDS 2.0)
+(const REOPEN-ATTEMPTS 3)
+
+(const MAX-MARKS 64)
+;;; A level that may be speech: just under the quietest the engine takes for it, which is
+;;; 0.004, or -48 dB.
+(const MAYBE-SPEECH 0.19)
+;;; The mark that everything has settled after. The main thread's own start at 1.
+(const LAST-MARK 1000000000)
+
+;;; What the main thread collects: an engine Heard, or one of these.
+(const READY 10)
+(const ENDED 11)
+
+(defstruct Note [(next (ptr Note)) (heard engine/Heard)])
+
+;;; Shared by three threads, under the mutex. Each holds a reference, and the last to let
+;;; go frees it, so the main thread can walk away from a decode that is taking too long.
+(defstruct Talk
+  [(mutex (array i8 64))
+   (changed (array i8 48))
+   (refs i64)
+   (wake (ptr i8))
+   ;; Audio not yet heard, and the marks asked for, each with where in that audio.
+   (pending engine/Samples)
+   (marks (array i64 64))
+   (mark-at (array i64 64))
+   (mark-count i64)
+   (last-mark i64)
+   ;; Asked for by the main thread.
+   (open bool)
+   (stop bool)
+   (abandoned bool)
+   (muted-until f64)
+   ;; Known by the threads.
+   (closed bool)
+   (capturing bool)
+   (last-audio f64)
+   (level f32)
+   (loudest f32)
+   (levels i64)
+   ;; Whether the listener has words to come, and whether audio it hasn't taken may hold more.
+   (unsettled bool)
+   (unheard bool)
+   (notes (ptr Note))
+   (last-note (ptr Note))])
+
+(defn lock! [(t (ptr Talk))] (-> void)
+  (pthread_mutex_lock (p/cast (ptr i8) (mut (.mutex t)))) (do))
+(defn unlock! [(t (ptr Talk))] (-> void)
+  (pthread_mutex_unlock (p/cast (ptr i8) (mut (.mutex t)))) (do))
+(defn changed! [(t (ptr Talk))] (-> void)
+  (pthread_cond_broadcast (p/cast (ptr i8) (mut (.changed t)))) (do))
+
+(defn release-talk! [(t (ptr Talk))] (-> void)
+  (lock! t)
+  (set! (.refs t) (- (.refs t) 1))
+  (let [left (.refs t)]
+    (unlock! t)
+    (when (= left 0)
+      (let [(mut note) (.notes t)]
+        (while (!= (p/cast i64 (load note)) 0)
+          (let [next (.next (load note))]
+            (free (.text (.heard (load note))))
+            (free (p/cast (ptr i8) (load note)))
+            (set! note next))))
+      (engine/samples-free! (mut (.pending t)))
+      (pthread_cond_destroy (p/cast (ptr i8) (mut (.changed t))))
+      (pthread_mutex_destroy (p/cast (ptr i8) (mut (.mutex t))))
+      (free (p/cast (ptr i8) t)))))
+
+(defn wake-main! [(t (ptr Talk))] (-> void)
+  (p/call-ptr (p/cast (fnptr (cc/C) [] void) (.wake t))))
+
+;;; Leave HEARD for the main thread, which then owns its text.
+(defn tell! [(t (ptr Talk)) (heard engine/Heard)] (-> void)
+  (let [note (p/cast (ptr Note) (malloc (p/cast u64 (sizeof Note))))]
+    (set! note (Note :next (p/cast (ptr Note) 0) :heard heard))
+    (lock! t)
+    (if (= (p/cast i64 (.last-note t)) 0)
+        (set! (.notes t) note)
+        (set! (.next (.last-note t)) note))
+    (set! (.last-note t) note)
+    (unlock! t)
+    (wake-main! t)))
+
+(defn failed! [(t (ptr Talk)) (reason (ptr i8))] (-> void)
+  (tell! t (engine/heard engine/FAILED (strdup reason) 0)))
+
+;;; ---- the microphone ---------------------------------------------------------------
+
+;;; Called on the audio queue's own thread.
+(defn on-audio [(user (ptr i8)) (queue (ptr i8)) (buffer (ptr i8))
+                (time (ptr i8)) (packets u32) (description (ptr i8))] (-> void)
+  (let [t (p/cast (ptr Talk) user)
+        data (load (p/cast (ptr (ptr f32)) (index buffer BUFFER-DATA)))
+        bytes (load (p/cast (ptr u32) (index buffer BUFFER-SIZE)))
+        count (/ (p/cast i64 bytes) 4)
+        now (CACurrentMediaTime)]
+    (lock! t)
+    (when (< now (.muted-until t))
+      (memset (p/cast (ptr i8) data) (: 0 i32) (p/cast u64 bytes)))
+    (engine/samples-push! (mut (.pending t)) data count)
+    (set! (.last-audio t) now)
+    (set! (.level t) (engine/level-of data count))
+    (when (> (.level t) (.loudest t)) (set! (.loudest t) (.level t)))
+    (set! (.levels t) (+ (.levels t) 1))
+    (when (> (p/cast f64 (.level t)) MAYBE-SPEECH) (set! (.unheard t) true))
+    (changed! t)
+    (let [capturing (.capturing t)]
+      (unlock! t)
+      (when capturing
+        (AudioQueueEnqueueBuffer queue buffer (: 0 u32) (p/cast (ptr i8) 0)))
+      (wake-main! t))))
+
+(defn open-microphone! [(t (ptr Talk))] (-> (ptr i8))
+  (let [(mut format)
+          (AudioFormat :sample-rate 16000.0 :format-id (p/cast u32 LINEAR-PCM)
+                       :flags (p/cast u32 FLOAT-PACKED) :bytes-per-packet (: 4 u32)
+                       :frames-per-packet (: 1 u32) :bytes-per-frame (: 4 u32)
+                       :channels (: 1 u32) :bits (: 32 u32) :reserved (: 0 u32))
+        none (p/cast (ptr i8) 0)
+        (mut queue) (zeroed (ptr i8))]
+    (if (!= (AudioQueueNewInput (mut format) (p/cast (ptr i8) (fnptr-of on-audio))
+                                (p/cast (ptr i8) t) none none (: 0 u32) (mut queue))
+            (: 0 i32))
+        none
+        (do
+          (lock! t)
+          (set! (.capturing t) true)
+          (set! (.last-audio t) (CACurrentMediaTime))
+          (unlock! t)
+          (for [i 0 4]
+            (let [(mut buffer) (zeroed (ptr i8))]
+              (AudioQueueAllocateBuffer (load queue) (p/cast u32 BUFFER-BYTES) (mut buffer))
+              (AudioQueueEnqueueBuffer (load queue) (load buffer) (: 0 u32) none)))
+          (if (= (AudioQueueStart (load queue) none) (: 0 i32))
+              (load queue)
+              (do (AudioQueueDispose (load queue) (: 1 u8)) none))))))
+
+;;; Returns once the last of the audio is in.
+(defn close-microphone! [(t (ptr Talk)) (queue (ptr i8))] (-> void)
+  (AudioQueueStop queue (: 1 u8))
+  (lock! t)
+  (set! (.capturing t) false)
+  (changed! t)
+  (unlock! t)
+  (AudioQueueDispose queue (: 1 u8))
+  (do))
+
+(defn microphone-main [(argument (ptr i8))] (-> (ptr i8))
+  (let [t (p/cast (ptr Talk) argument)
+        (mut queue) (zeroed (ptr i8))
+        (mut attempts) 0
+        (mut heard-from) 0
+        (mut half-second) (zeroed (array i64 2))]
+    (set! (index (p/cast (ptr i64) (mut half-second)) 1) 500000000)
+    (lock! t)
+    (while (not (.stop t))
+      (let [holding (!= (p/cast i64 (load queue)) 0)
+            lost (and holding (> (- (CACurrentMediaTime) (.last-audio t)) LOST-SECONDS))]
+        (when (> (.levels t) (load heard-from))
+          (set! heard-from (.levels t))
+          (set! attempts 0))
+        (cond (and holding (or lost (not (.open t))))
+                (do
+                  (unlock! t)
+                  (close-microphone! t (load queue))
+                  (set! queue (p/cast (ptr i8) 0))
+                  (lock! t))
+              (and (.open t) (not holding) (>= (load attempts) REOPEN-ATTEMPTS))
+                (do
+                  (set! (.stop t) true)
+                  (unlock! t)
+                  (failed! t c"Couldn't use the microphone. Check System Settings → Sound.")
+                  (lock! t))
+              (and (.open t) (not holding))
+                (do
+                  (set! attempts (+ (load attempts) 1))
+                  (unlock! t)
+                  (set! queue (open-microphone! t))
+                  (lock! t)
+                  ;; A device that is changing over is often ready a moment later.
+                  (when (and (= (p/cast i64 (load queue)) 0) (not (.stop t)))
+                    (pthread_cond_timedwait_relative_np (p/cast (ptr i8) (mut (.changed t)))
+                                                        (p/cast (ptr i8) (mut (.mutex t)))
+                                                        (p/cast (ptr i8) (mut half-second)))))
+              :else
+                (pthread_cond_timedwait_relative_np (p/cast (ptr i8) (mut (.changed t)))
+                                                    (p/cast (ptr i8) (mut (.mutex t)))
+                                                    (p/cast (ptr i8) (mut half-second))))))
+    (unlock! t)
+    (when (!= (p/cast i64 (load queue)) 0) (close-microphone! t (load queue)))
+    (lock! t)
+    (set! (.closed t) true)
+    (changed! t)
+    (unlock! t)
+    (release-talk! t)
+    (p/cast (ptr i8) 0)))
+
+;;; ---- turning it into words ----------------------------------------------------------
+
+;;; Give LISTENER the audio that came in, split at the marks asked for. True once the
+;;; microphone is closed for good, when no more will come.
+(defn take-audio! [(t (ptr Talk)) (listener (ptr engine/Listener)) (idle bool)] (-> bool)
+  (lock! t)
+  (while (and idle (= (.. t pending len) 0) (= (.mark-count t) 0)
+              (not (and (engine/marks-waiting? listener) (not (.capturing t))))
+              (not (and (.stop t) (.closed t))) (not (.abandoned t)))
+    (pthread_cond_wait (p/cast (ptr i8) (mut (.changed t))) (p/cast (ptr i8) (mut (.mutex t)))))
+  (let [(mut audio) (.pending t)
+        marks (.marks t)
+        mark-at (.mark-at t)
+        count (.mark-count t)
+        capturing (.capturing t)
+        over (and (.stop t) (.closed t))
+        (mut from) 0]
+    (set! (.pending t) (zeroed engine/Samples))
+    (set! (.mark-count t) 0)
+    ;; Until it has been listened to, which can take a decode, assume it was speech.
+    (when (.unheard t) (set! (.unsettled t) true))
+    (set! (.unheard t) false)
+    (unlock! t)
+    (for [i 0 count]
+      (let [to (get mark-at i)]
+        (engine/hear! listener (index (.data audio) (load from)) (- to (load from)))
+        (engine/mark! listener (get marks i))
+        (set! from to)))
+    (engine/hear! listener (index (.data audio) (load from)) (- (.len audio) (load from)))
+    (engine/samples-free! (mut audio))
+    (when (not capturing) (engine/flush! listener))
+    over))
+
+(defn listener-main [(argument (ptr i8))] (-> (ptr i8))
+  (let [t (p/cast (ptr Talk) argument)
+        (mut listener) (engine/listener (fnptr-of server/decode!))
+        (mut idle) true
+        (mut ending) false
+        (mut going) (>= (server/ensure-server) (: 0 i32))]
+    (if (load going)
+        (tell! t (engine/heard READY (p/cast (ptr i8) 0) 0))
+        (failed! t (server/last-error)))
+    (while (and (load going) (not (.abandoned t)))
+      (when (and (take-audio! t (mut listener) (load idle)) (not (load ending)))
+        (engine/mark! (mut listener) LAST-MARK)
+        (engine/flush! (mut listener))
+        (set! ending true))
+      (let [heard (engine/listen! (mut listener))
+            unsettled (engine/unsettled? (mut listener))]
+        (set! idle (and (= (.kind heard) engine/NOTHING) (not (load ending))))
+        (lock! t)
+        (set! (.unsettled t) unsettled)
+        (unlock! t)
+        (cond (= (.kind heard) engine/NOTHING) (do)
+              (= (.kind heard) engine/FAILED)
+                (do (failed! t (server/last-error)) (set! going false))
+              (= (.mark heard) LAST-MARK)
+                (do (tell! t (engine/heard ENDED (p/cast (ptr i8) 0) 0)) (set! going false))
+              :else (tell! t heard))))
+    (engine/listener-free! (mut listener))
+    (release-talk! t)
+    (p/cast (ptr i8) 0)))
+
+(export-c [on-audio :as "lith_speech_on_audio"]
+          [microphone-main :as "lith_speech_microphone"]
+          [listener-main :as "lith_speech_listener"])
+
+;;; ---- for the main thread -------------------------------------------------------------
+
+(defn start-thread! [(main (ptr i8)) (argument (ptr i8))] (-> bool)
+  (let [(mut thread) (zeroed u64)]
+    (if (= (pthread_create (mut thread) (p/cast (ptr i8) 0) main argument) (: 0 i32))
+        (do (pthread_detach (load thread)) true)
+        false)))
+
+;;; Start listening. WAKE is called from other threads when there is something to collect.
+;;; Null if the threads couldn't be started.
+(defn begin! [(wake (ptr i8))] (-> (ptr Talk))
+  (let [t (p/cast (ptr Talk) (malloc (p/cast u64 (sizeof Talk))))]
+    (set! t (zeroed Talk))
+    (pthread_mutex_init (p/cast (ptr i8) (mut (.mutex t))) (p/cast (ptr i8) 0))
+    (pthread_cond_init (p/cast (ptr i8) (mut (.changed t))) (p/cast (ptr i8) 0))
+    (set! (.wake t) wake)
+    (set! (.open t) true)
+    (set! (.refs t) 3)
+    (cond (not (start-thread! (p/cast (ptr i8) (fnptr-of microphone-main)) (p/cast (ptr i8) t)))
+            (do (set! (.refs t) 1) (release-talk! t) (p/cast (ptr Talk) 0))
+          (not (start-thread! (p/cast (ptr i8) (fnptr-of listener-main)) (p/cast (ptr i8) t)))
+            (do (release-talk! t) (finish! t) (release-talk! t) (p/cast (ptr Talk) 0))
+          :else t)))
+
+;;; Ask to be told when everything said up to now has settled.
+(defn ask-mark! [(t (ptr Talk))] (-> i64)
+  (lock! t)
+  ;; With this many waiting to be read, the newest one will do for this as well.
+  (when (< (.mark-count t) MAX-MARKS)
+    (set! (.last-mark t) (+ (.last-mark t) 1))
+    (set! (.marks t) (.mark-count t) (.last-mark t))
+    (set! (.mark-at t) (.mark-count t) (.. t pending len))
+    (set! (.mark-count t) (+ (.mark-count t) 1))
+    (changed! t))
+  (let [mark (.last-mark t)]
+    (unlock! t)
+    mark))
+
+;;; Open or close the microphone, keeping what it has heard.
+(defn open! [(t (ptr Talk)) (open bool)] (-> void)
+  (lock! t)
+  (set! (.open t) open)
+  (changed! t)
+  (unlock! t))
+
+;;; Ignore the next SECONDS, as when a key was struck.
+(defn mute! [(t (ptr Talk)) (seconds f64)] (-> void)
+  (lock! t)
+  (set! (.muted-until t) (+ (CACurrentMediaTime) seconds))
+  (unlock! t))
+
+;;; Stop listening. What was said still settles, and then ENDED comes.
+(defn finish! [(t (ptr Talk))] (-> void)
+  (lock! t)
+  (set! (.stop t) true)
+  (changed! t)
+  (unlock! t))
+
+;;; Walk away from it, whatever its threads are doing.
+(defn abandon! [(t (ptr Talk))] (-> void)
+  (lock! t)
+  (set! (.stop t) true)
+  (set! (.abandoned t) true)
+  (changed! t)
+  (unlock! t)
+  (release-talk! t))
+
+;;; Whether anything said up to now may have yet to settle, the model loading included.
+(defn unsettled? [(t (ptr Talk))] (-> bool)
+  (lock! t)
+  (let [unsettled (or (.unsettled t) (.unheard t))]
+    (unlock! t)
+    unsettled))
+
+;;; The next thing heard, whose text the caller frees, or NOTHING.
+(defn collect! [(t (ptr Talk))] (-> engine/Heard)
+  (lock! t)
+  (let [note (.notes t)]
+    (if (= (p/cast i64 note) 0)
+        (do (unlock! t) (engine/heard engine/NOTHING (p/cast (ptr i8) 0) 0))
+        (let [heard (.heard note)]
+          (set! (.notes t) (.next note))
+          (when (= (p/cast i64 (.notes t)) 0) (set! (.last-note t) (p/cast (ptr Note) 0)))
+          (unlock! t)
+          (free (p/cast (ptr i8) note))
+          heard))))
+
+(defstruct Level [(now f32) (loudest f32) (count i64)])
+
+(defn level [(t (ptr Talk))] (-> Level)
+  (lock! t)
+  (let [l (Level :now (.level t) :loudest (.loudest t) :count (.levels t))]
+    (unlock! t)
+    l))

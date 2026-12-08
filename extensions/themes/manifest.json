@@ -1,0 +1,1 @@
+{"id":"lith.themes","name":"Theme Switcher","version":"0.1.0","apiVersion":1,"entry":"index.js","capabilities":["panels","theme.select","notifications"]}

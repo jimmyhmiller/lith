@@ -1,0 +1,49 @@
+{
+  "extension": "lith.core",
+  "id": "shortcut-guide",
+  "view": {
+    "type": "column",
+    "children": [
+      {
+        "type": "text",
+        "text": "\u2318 Scroll     Pan the canvas"
+      },
+      {
+        "type": "text",
+        "text": "\u2318 + / \u2212     Zoom in or out"
+      },
+      {
+        "type": "text",
+        "text": "\u2318\u21e70     Actual size"
+      },
+      {
+        "type": "text",
+        "text": "Overview     Fit all panes"
+      },
+      {
+        "type": "text",
+        "text": "\u2318K     Commands, or ask an agent"
+      },
+      {
+        "type": "text",
+        "text": "\u2318\u21e7K     Say it instead"
+      },
+      {
+        "type": "text",
+        "text": "\u2318\u21e7T     Dictate where you are typing"
+      },
+      {
+        "type": "text",
+        "text": "\u2318P     Find a pane"
+      },
+      {
+        "type": "text",
+        "text": "\u2303`     Console: errors and output"
+      },
+      {
+        "type": "text",
+        "text": "\u2325 Drag     Move one grouped pane"
+      }
+    ]
+  }
+}

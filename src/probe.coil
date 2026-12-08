@@ -1,0 +1,335 @@
+(module lith.probe)
+(import "lith.native" :use *)
+(import "lith.util" :as u)
+(import "lith.storage" :as store)
+(import "lith.board" :as board)
+(import "lith.web" :as web)
+(import "lith.extensions" :as ext)
+(import "lith.terminal" :as terminal)
+(import "lith.panel" :as panel)
+(import "lith.canvas-model" :as model)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+;;; A real WebKit integration probe, driven by the application's normal run loop.
+;;; It changes model geometry and queries our own local fixture. It does not synthesize
+;;; OS input and does not claim to test IME, drag/drop, or human pointer accuracy.
+(defstruct Probe
+  [(enabled bool)
+   (done bool)
+   (step i64)
+   (deadline f64)
+   (result-path (ptr i8))
+   (results (ptr i8))
+   (snapshot-path (ptr i8))
+   (snapshot-done bool)
+   (snapshot-ok bool)
+   (initial-pid i64)])
+
+(defn state [] (-> (ptr Probe))
+  (p/alloc-static Probe))
+
+(defn record! [(name (ptr i8)) (passed bool)] (-> void)
+  (let [d (store/dictionary)]
+    (store/put! d c"test" (ns name))
+    (store/put! d c"passed" (store/flag passed))
+    (store/add! (.results (state)) d)
+    (printf c"PROBE %s %s\n" (if passed c"PASS" c"FAIL") name)
+    (do)))
+
+(defn start! [(result-path (ptr i8))] (-> void)
+  (let [s (state)]
+    (set! (.enabled s) true)
+    (set! (.result-path s) (u/retain result-path))
+    (set! (.snapshot-path s) (u/retain (u/append result-path (ns c".png"))))
+    (set! (.results s) (new c"NSMutableArray"))
+    (set! (.deadline s) (+ (CACurrentMediaTime) 25.0))))
+
+(defn finish! [] (-> void)
+  (let [s (state)
+        encoded (u/json (.results s))]
+    (msg i8
+         encoded
+         (sel c"writeToFile:atomically:encoding:error:")
+         [(ptr i8) i8 u64 (ptr i8)]
+         (.result-path s)
+         (: 1 i8)
+         4
+         (nil))
+    (release encoded)
+    (set! (.done s) true)
+    (do)))
+
+(defn fixture [] (-> (ptr board/Pane))
+  (let [(mut result) (p/cast (ptr board/Pane) 0)]
+    (for [i 0 (board/count)]
+      (when (= (.kind (board/at i)) 2) (set! result (board/at i))))
+    (load result)))
+
+(defn check-width! [(w (ptr web/Web)) (expected f64) (name (ptr i8))] (-> bool)
+  (if (> (store/count (.messages w)) 0)
+      (let [d (store/at (.messages w) (- (store/count (.messages w)) 1))]
+        (record! name (= (store/value d c"width") expected))
+        (msg i64 (.messages w) (sel c"removeAllObjects") [])
+        true)
+      false))
+
+(extern dlsym :cc (cc/C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+
+;;; Apple Blocks ABI: global storage, static descriptor, no captured objects.
+(defstruct Descriptor [(reserved u64) (size u64) (signature (ptr i8))])
+
+(defstruct GlobalBlock
+  [(isa (ptr i8))
+   (flags i32)
+   (reserved i32)
+   (invoke (ptr i8))
+   (descriptor (ptr Descriptor))])
+
+(defn snapshot-result [(block (ptr i8)) (image (ptr i8)) (error (ptr i8))]
+  (-> void)
+  (let [s (state)]
+    (set! (.snapshot-done s) true)
+    (when (!= (p/cast i64 image) 0)
+      (let [tiff (msg (ptr i8) image (sel c"TIFFRepresentation") [])
+            rep
+              (msg (ptr i8)
+                   (class c"NSBitmapImageRep")
+                   (sel c"imageRepWithData:")
+                   [(ptr i8)]
+                   tiff)
+            png
+              (msg (ptr i8)
+                   rep
+                   (sel c"representationUsingType:properties:")
+                   [u64 (ptr i8)]
+                   4
+                   (store/dictionary))]
+        (set! (.snapshot-ok s)
+              (!= (msg i8
+                       png
+                       (sel c"writeToFile:atomically:")
+                       [(ptr i8) i8]
+                       (.snapshot-path s)
+                       (: 1 i8))
+                  (: 0 i8)))))))
+
+(defn snapshot! [(w (ptr web/Web))] (-> void)
+  (let [descriptor (p/alloc-static Descriptor)
+        block (p/alloc-static GlobalBlock)]
+    (set! descriptor
+          (Descriptor
+            :reserved 0
+            :size (p/cast u64 (p/sizeof GlobalBlock))
+            :signature c"v@?@@"))
+    (set! block
+          (GlobalBlock
+            :isa (dlsym (p/cast (ptr i8) -2) c"_NSConcreteGlobalBlock")
+            :flags 1342177280
+            :reserved 0
+            :invoke (p/cast (ptr i8) (fnptr-of snapshot-result))
+            :descriptor descriptor))
+    (msg i64
+         (.view w)
+         (sel c"takeSnapshotWithConfiguration:completionHandler:")
+         [(ptr i8) (ptr i8)]
+         (nil)
+         (p/cast (ptr i8) block))
+    (do)))
+
+(defn tick! [] (-> void)
+  (let [s (state)
+        v (fixture)]
+    (when (and (.enabled s) (not (.done s)))
+      (if (> (CACurrentMediaTime) (.deadline s))
+          (do (record! c"probe completed before deadline" false) (finish!))
+          (when (and (!= (p/cast i64 v) 0) (!= (p/cast i64 (.web v)) 0))
+            (let [w (.web v)
+                  b (board/state)]
+              (cond (and (= (.step s) 0)
+                         (> (.finished w) 0)
+                         (> (ext/count) 0)
+                         (not (.busy (ext/at 0))))
+                      (do
+                        (record! c"native WKWebView navigated local fixture"
+                                 true)
+                        (record! c"JavaScriptCore extension registered commands"
+                                 (> (store/count (.commands (ext/at 0))) 0))
+                        (record! c"Ghostty terminal surface created"
+                                 (!= (p/cast i64
+                                             (.surface (.terminal (board/at 0))))
+                                     0))
+                        (msg i64 (.messages w) (sel c"removeAllObjects") [])
+                        (set! (.camera b)
+                              (model/Camera
+                                :x 0.0
+                                :y 0.0
+                                :zoom 0.5))
+                        (board/layout!)
+                        (web/evaluate! w (ns c"report()"))
+                        (set! (.step s) 1))
+                    (and (= (.step s) 1)
+                         (check-width! w
+                                       680.0
+                                       c"0.5x canvas zoom preserves 680px web viewport"))
+                      (do
+                        (set! (.camera b)
+                              (model/Camera
+                                :x 0.0
+                                :y 0.0
+                                :zoom 2.0))
+                        (board/layout!)
+                        (web/evaluate! w
+                                       (ns c"document.querySelector('#name').value='persistent web state'; report()"))
+                        (set! (.step s) 2))
+                    (and (= (.step s) 2)
+                         (check-width! w
+                                       680.0
+                                       c"2x canvas zoom preserves 680px web viewport"))
+                      (do
+                        (set! (.bounds v) (rect 24.0 24.0 820.0 560.0))
+                        (set! (.camera b) (model/camera))
+                        (board/layout!)
+                        (web/evaluate! w (ns c"report()"))
+                        (set! (.step s) 3))
+                    (and (= (.step s) 3) (> (store/count (.messages w)) 0))
+                      (do
+                        (record! c"web state survives canvas transform and pane resize"
+                                 (u/equal? (store/get (store/at (.messages w) 0)
+                                                      c"name")
+                                           (ns c"persistent web state")))
+                        (check-width! w
+                                      820.0
+                                      c"pane resize changes web viewport to 820px")
+                        (snapshot! w)
+                        (ext/command! 0 (ns c"counter.increment") (nil))
+                        (set! (.step s) 4))
+                    (and (= (.step s) 4)
+                         (.snapshot-done s)
+                         (not (.busy (ext/at 0))))
+                      (do
+                        (record! c"WKWebView snapshot produces PNG"
+                                 (.snapshot-ok s))
+                        (record! c"TypeScript action updates durable state"
+                                 (> (store/value (.saved (ext/at 0)) c"count")
+                                    0.0))
+                        (let [(mut found) false]
+                          (for [i 0 (board/count)]
+                            (when (= (.kind (board/at i)) 3) (set! found true)))
+                          (record! c"TypeScript native panel exists without webview"
+                                   (load found)))
+                        (layout-checks! v)
+                        (finish!))
+                    :else (do)))))))
+  (do))
+
+(defn layout-checks! [(v (ptr board/Pane))] (-> void)
+  (let [b (board/state)
+        original (.bounds v)
+        terminal (board/at 0)
+        term-x (.x (.bounds terminal))]
+    (board/reveal! v)
+    (board/toggle-focus!)
+    (record! c"focus enlarges the live pane" (> (.w (.bounds v)) (.w original)))
+    (record! c"focus saves the underlying layout size"
+             (= (store/value (store/at (board/save) 1) c"w") (.w original)))
+    (board/end-focus!)
+    (board/layout!)
+    (record! c"leaving focus restores the original dimensions"
+             (and (= (.w (.bounds v)) (.w original))
+                  (= (.h (.bounds v)) (.h original))))
+    (board/checkpoint!)
+    (set! (.bounds v)
+          (rect (+ (.x original) 40.0)
+                (.y original)
+                (.w original)
+                (.h original)))
+    (board/undo!)
+    (record! c"layout undo restores geometry"
+             (= (.x (.bounds v)) (.x original)))
+    (board/redo!)
+    (record! c"layout redo restores the edit"
+             (= (.x (.bounds v)) (+ (.x original) 40.0)))
+    (board/undo!)
+    (board/set-group! v (ns c"probe"))
+    (board/set-group! terminal (ns c"probe"))
+    (board/checkpoint!)
+    (set! (.start-bounds b) (.bounds v))
+    (board/move-drag! v 16.0 8.0 true)
+    (record! c"group drag moves both panes together"
+             (and (= (.x (.bounds v)) (+ (.x original) 16.0))
+                  (= (.x (.bounds terminal)) (+ term-x 16.0))))
+    (board/undo!)
+    (board/set-group! v (ns c""))
+    (board/set-group! terminal (ns c""))
+    (board/focus! v)
+    (board/pin!)
+    (let [before (msg Rect (.host v) (sel c"frame") []) camera (.camera b)]
+      (set! (.camera b) (model/Camera :x 100.0 :y 80.0 :zoom 0.75))
+      (board/layout!)
+      (let [after (msg Rect (.host v) (sel c"frame") [])]
+        (record! c"screen pin preserves native frame while canvas pans and zooms"
+          (and (= (.x before) (.x after)) (= (.y before) (.y after)) (= (.w before) (.w after)) (= (.h before) (.h after)))))
+      (record! c"background widget hides pane heading" (!= (msg i8 (.heading v) (sel c"isHidden") []) (: 0 i8)))
+      (record! c"background web widget removes browser chrome" (.chromeless (.web v)))
+      (record! c"screen pin is persisted" (store/flag? (store/at (board/save) 1) c"pinned"))
+      (set! (.camera b) camera) (board/focus! v) (board/pin!)
+      (record! c"screen pin toggles off" (not (.pinned v)))
+      (board/pin!))
+    (for [i 0 (board/count)]
+      (let [pane (board/at i)]
+        (when (= (.kind pane) 3)
+          (let [pnl (.panel pane) children (msg (ptr i8) (msg (ptr i8) (.document pnl) (sel c"subviews") []) (sel c"copy") [])
+                width (.width pnl) height (.height pnl)]
+            (for [step 0 30] (panel/resize! pnl (rect 0.0 0.0 (+ width (p/cast f64 step)) (+ height (p/cast f64 step)))))
+            (let [after (msg (ptr i8) (.document pnl) (sel c"subviews") []) (mut same) (= (store/count after) (store/count children))]
+              (for [j 0 (store/count children)]
+                (when (!= (p/cast i64 (store/at children j)) (p/cast i64 (store/at after j))) (set! same false)))
+              (record! c"native panel resize preserves every control instance" (load same)))
+            (panel/resize! pnl (rect 0.0 0.0 width height)) (release children)))))
+    (pan-checks! terminal)
+    (rename-checks! terminal)
+    (web/find! (.web v) (ns c"pane"))))
+
+(defn rename-checks! [(pane (ptr board/Pane))] (-> void)
+  (let [target (.actions (board/state)) sender (new c"NSMenuItem") original (u/retain (.title pane))]
+    (board/focus! pane)
+    (msg i64 sender (sel c"setTag:") [i64] 24)
+    (msg i64 target (sel c"action:") [(ptr i8)] sender)
+    (record! c"rename edits the existing pane heading" (!= (msg i8 (.heading pane) (sel c"isEditable") []) (: 0 i8)))
+    (msg i64 (.heading pane) (sel c"setStringValue:") [(ptr i8)] (ns c"Native rename check"))
+    (msg i8 target (sel c"control:textView:doCommandBySelector:") [(ptr i8) (ptr i8) (ptr i8)] (.heading pane) (nil) (sel c"insertNewline:"))
+    (record! c"Return commits the inline pane name" (u/equal? (.title pane) (ns c"Native rename check")))
+    (msg i64 target (sel c"action:") [(ptr i8)] sender)
+    (msg i64 (.heading pane) (sel c"setStringValue:") [(ptr i8)] (ns c"Discard this edit"))
+    (msg i8 target (sel c"control:textView:doCommandBySelector:") [(ptr i8) (ptr i8) (ptr i8)] (.heading pane) (nil) (sel c"cancelOperation:"))
+    (record! c"Escape restores the label without renaming" (and (u/equal? (.title pane) (ns c"Native rename check")) (u/equal? (msg (ptr i8) (.heading pane) (sel c"stringValue") []) (ns c"Native rename check"))))
+    (msg i64 target (sel c"action:") [(ptr i8)] sender)
+    (msg i64 (.heading pane) (sel c"setStringValue:") [(ptr i8)] original)
+    (msg i8 target (sel c"control:textView:doCommandBySelector:") [(ptr i8) (ptr i8) (ptr i8)] (.heading pane) (nil) (sel c"insertNewline:"))
+    (release original) (release sender)))
+
+(defn pan-checks! [(pane (ptr board/Pane))] (-> void)
+  (let [b (board/state) camera (.camera b) hand (.hand b)]
+    (board/reveal! pane)
+    (set! (.hand b) true)
+    (let [r (model/project (board/pane-camera pane) (.bounds pane))
+          pt (Point :x (+ (.x r) 60.0) :y (+ (.y r) 80.0))]
+      (record! c"pan starts over a live terminal in hand mode"
+        (board/scroll! pt false 1 0 100.0 -10.0 0.0))
+      (set! (.hand b) false)
+      (let [x (.x (.camera b))]
+        (record! c"captured pan crosses live terminal without handing off"
+          (board/scroll! pt false 4 0 100.1 -10.0 0.0))
+        (record! c"captured pan updates the native canvas camera"
+          (> (.x (.camera b)) x)))
+      (board/scroll! pt false 8 0 100.2 0.0 0.0)
+      (record! c"canvas retains momentum over live terminal"
+        (board/scroll! pt false 0 1 100.3 -10.0 0.0))
+      (board/scroll! pt false 0 8 100.4 0.0 0.0)
+      (record! c"next terminal scroll stays with terminal"
+        (not (board/scroll! pt false 1 0 101.0 -10.0 0.0)))
+      (board/scroll! pt false 16 0 101.1 0.0 0.0))
+    (set! (.hand b) hand)
+    (set! (.camera b) camera)
+    (board/layout!)))

@@ -1,0 +1,420 @@
+(module lith.console)
+(import "coil.cc" :as cc)
+(import "coil.math" :use [min max])
+(import "coil.primitive" :as p)
+(import "lith.native" :use *)
+(import "lith.storage" :as store)
+(import "lith.util" :as u)
+(import "lith.theme" :as theme)
+(import "lith.prose" :as prose)
+
+;;; The console: a drawer at the foot of the window, below the canvas, that keeps all of
+;;; what Lith and its extensions have said, in full. Messages has what Lith told you in
+;;; the status line. Extensions has what extensions printed, their failures with where
+;;; they happened, and the errors of their pages. ⌃` or a click on the status line
+;;; opens it.
+
+(const MESSAGES 0)
+(const EXTENSIONS 1)
+(const TABS 2)
+;;; The entries a tab keeps. Past this many and a few more, the oldest go.
+(const KEPT 2000)
+(const SLACK 200)
+(const HEADER 30.0)
+(const LOWEST 90.0)
+(const FIRST-HEIGHT 220.0)
+;;; The longest entry kept, in characters.
+(const LONGEST 20000)
+
+(defstruct Console
+  [(tabs (ptr i8))
+   (unseen (ptr i8))
+   (last-tab i64)
+   (shown-tab i64)
+   (open bool)
+   (height f64)
+   (width f64)
+   (rendered i64)
+   (rendered-tab i64)
+   (dirty bool)
+   (view (ptr i8))
+   (header (ptr i8))
+   (edge (ptr i8))
+   (handle (ptr i8))
+   (scroll (ptr i8))
+   (text (ptr i8))
+   (buttons (ptr i8))
+   (bar (ptr i8))
+   (clear (ptr i8))
+   (close (ptr i8))
+   (empty (ptr i8))
+   (delegate (ptr i8))
+   (moved (ptr i8))
+   (times (ptr i8))
+   (status (ptr i8))
+   (over (ptr i8))
+   (drag-from f64)
+   (drag-height f64)])
+
+(defn state [] (-> (ptr Console)) (p/alloc-static Console))
+
+(defn nil? [(value (ptr i8))] (-> bool) (= (p/cast i64 value) 0))
+(defn is? [(value (ptr i8)) (text (ptr i8))] (-> bool) (u/equal? value (ns text)))
+
+(defn tab-name [(tab i64)] (-> (ptr i8)) (if (= tab MESSAGES) c"Messages" c"Extensions"))
+
+;;; The tabs' entries, made the first time they are wanted.
+(defn tabs [] (-> (ptr i8))
+  (let [s (state)]
+    (when (nil? (.tabs s))
+      (set! (.tabs s) (new c"NSMutableArray"))
+      (set! (.unseen s) (new c"NSMutableArray"))
+      (set! (.height s) FIRST-HEIGHT)
+      (for [i 0 TABS]
+        (let [entries (new c"NSMutableArray")]
+          (store/add! (.tabs s) entries) (release entries)
+          (store/add! (.unseen s) (store/number 0.0))
+          (do))))
+    (.tabs s)))
+
+(defn entries [(tab i64)] (-> (ptr i8)) (store/at (tabs) tab))
+
+(defn unseen [(tab i64)] (-> i64)
+  (tabs)
+  (p/cast i64 (msg f64 (store/at (.unseen (state)) tab) (sel c"doubleValue") [])))
+
+(defn set-unseen! [(tab i64) (n i64)] (-> void)
+  (tabs)
+  (msg i64 (.unseen (state)) (sel c"replaceObjectAtIndex:withObject:") [u64 (ptr i8)]
+       (p/cast u64 tab) (store/number (p/cast f64 n)))
+  (do))
+
+(defn open? [] (-> bool) (.open (state)))
+
+;;; How tall the drawer is, nothing when it is closed.
+(defn height [] (-> f64) (if (.open (state)) (.height (state)) 0.0))
+
+(defn moved! [] (-> void)
+  (let [s (state)]
+    (when (not (nil? (.moved s))) (p/call-ptr (p/cast (fnptr (cc/C) [] void) (.moved s))))))
+
+;;; ---- what is kept ------------------------------------------------------------------------
+
+;;; Keep TEXT, from SOURCE, at LEVEL (error, warn, info or log), in TAB.
+(defn add! [(tab i64) (level (ptr i8)) (source (ptr i8)) (text (ptr i8))] (-> void)
+  (let [s (state)
+        list (entries tab)
+        entry (store/dictionary)
+        whole (u/text text)
+        kept (if (> (msg u64 whole (sel c"length") []) (p/cast u64 LONGEST))
+                 (u/append (msg (ptr i8) whole (sel c"substringToIndex:") [u64] (p/cast u64 LONGEST)) (ns c" …"))
+                 whole)]
+    (store/put! entry c"time" (msg (ptr i8) (class c"NSDate") (sel c"date") []))
+    (store/put! entry c"level" (ns level))
+    (store/put! entry c"source" (u/text source))
+    (store/put! entry c"text" kept)
+    (store/add! list entry)
+    (when (> (store/count list) (+ KEPT SLACK))
+      (msg i64 list (sel c"removeObjectsInRange:") [Range]
+           (Range :location (: 0 u64) :length (p/cast u64 (- (store/count list) KEPT))))
+      (when (= (.rendered-tab s) tab) (set! (.dirty s) true)))
+    (set! (.last-tab s) tab)
+    (when (and (is? (ns level) c"error") (not (and (.open s) (= (.shown-tab s) tab))))
+      (set-unseen! tab (+ (unseen tab) 1)))
+    (titles!)
+    (render!)))
+
+(defn note! [(level (ptr i8)) (source (ptr i8)) (text (ptr i8))] (-> void)
+  (add! MESSAGES level source text))
+
+;;; TEXT with its files named, not given as URLs: index.js:3:5, not file:///…/index.js:3:5.
+(defn short-files [(text (ptr i8))] (-> (ptr i8))
+  (msg (ptr i8) text (sel c"stringByReplacingOccurrencesOfString:withString:options:range:")
+       [(ptr i8) (ptr i8) u64 Range] (ns c"file://[^\\s:]*/") (ns c"") (: 1024 u64)
+       (Range :location (: 0 u64) :length (msg u64 text (sel c"length") []))))
+
+(defn extension! [(id (ptr i8)) (level (ptr i8)) (text (ptr i8))] (-> void)
+  (add! EXTENSIONS level id (short-files (u/text text))))
+
+(defn clear! [] (-> void)
+  (let [s (state)]
+    (msg i64 (entries (.shown-tab s)) (sel c"removeAllObjects") [])
+    (set-unseen! (.shown-tab s) 0)
+    (set! (.dirty s) true)
+    (titles!)
+    (render!)))
+
+;;; ---- how it looks -----------------------------------------------------------------------
+
+(defn font [] (-> (ptr i8)) (prose/mono 11.5 0.0))
+(defn tint [(name (ptr i8))] (-> (ptr i8)) (theme/color-of name))
+
+;;; Where a long entry's following lines start: past the time.
+(defn indent [] (-> f64)
+  (let [attributes (store/dictionary)]
+    (store/put! attributes c"NSFont" (font))
+    (.w (msg Size (ns c"00:00:00  ") (sel c"sizeWithAttributes:") [(ptr i8)] attributes))))
+
+(defn time-of [(entry (ptr i8))] (-> (ptr i8))
+  (let [s (state)]
+    (when (nil? (.times s))
+      (set! (.times s) (new c"NSDateFormatter"))
+      (msg i64 (.times s) (sel c"setDateFormat:") [(ptr i8)] (ns c"HH:mm:ss"))
+      (do))
+    (msg (ptr i8) (.times s) (sel c"stringFromDate:") [(ptr i8)] (store/get entry c"time"))))
+
+(defn level-color [(level (ptr i8))] (-> (ptr i8))
+  (cond (is? level c"error") (theme/ansi 1)
+        (is? level c"warn") (theme/ansi 3)
+        :else (tint c"terminalForeground")))
+
+;;; ENTRY as a line of the console. Its own line breaks stay within it, so what follows
+;;; them lines up under its first line.
+(defn line-of [(entry (ptr i8)) (first bool)] (-> (ptr i8))
+  (let [style (prose/paragraph (if first 0.0 4.0) (indent) 0.0)
+        out (msg (ptr i8) (new c"NSMutableAttributedString") (sel c"autorelease") [])
+        text (msg (ptr i8) (store/get entry c"text") (sel c"stringByReplacingOccurrencesOfString:withString:")
+                  [(ptr i8) (ptr i8)] (ns c"\n") (ns c"\xe2;\x80;\xa8;"))
+        source (store/get entry c"source")]
+    (when (not first) (prose/add! out (prose/plain (ns c"\n") (prose/attributes (font) (tint c"muted") style))))
+    (prose/add! out (prose/plain (u/append (time-of entry) (ns c"  ")) (prose/attributes (font) (tint c"muted") style)))
+    (when (> (msg u64 source (sel c"length") []) (: 0 u64))
+      (prose/add! out (prose/plain (u/append source (ns c"  ")) (prose/attributes (font) (tint c"accent") style))))
+    (prose/add! out (prose/plain text (prose/attributes (font) (level-color (store/get entry c"level")) style)))
+    out))
+
+(defn at-bottom? [] (-> bool)
+  (let [s (state)
+        seen (msg Rect (msg (ptr i8) (.scroll s) (sel c"contentView") []) (sel c"bounds") [])
+        whole (msg Rect (.text s) (sel c"frame") [])]
+    (>= (+ (.y seen) (.h seen)) (- (.h whole) 24.0))))
+
+;;; Show the shown tab's entries that aren't shown yet, or all of them again when the tab
+;;; or the theme changed or old entries went.
+(defn render! [] (-> void)
+  (let [s (state)]
+    (when (and (.open s) (not (nil? (.text s))))
+      (let [list (entries (.shown-tab s))
+            storage (msg (ptr i8) (.text s) (sel c"textStorage") [])
+            all (or (.dirty s) (!= (.rendered-tab s) (.shown-tab s)) (> (.rendered s) (store/count list)))
+            following (or all (at-bottom?))]
+        (msg i64 storage (sel c"beginEditing") [])
+        (when all
+          (msg i64 storage (sel c"deleteCharactersInRange:") [Range]
+               (Range :location (: 0 u64) :length (msg u64 storage (sel c"length") [])))
+          (set! (.rendered s) 0))
+        (for [i (.rendered s) (store/count list)]
+          (msg i64 storage (sel c"appendAttributedString:") [(ptr i8)] (line-of (store/at list i) (= i 0))))
+        (msg i64 storage (sel c"endEditing") [])
+        (set! (.rendered s) (store/count list))
+        (set! (.rendered-tab s) (.shown-tab s))
+        (set! (.dirty s) false)
+        (msg i64 (.empty s) (sel c"setHidden:") [i8] (if (> (store/count list) 0) (: 1 i8) (: 0 i8)))
+        (when following
+          (msg i64 (.text s) (sel c"scrollRangeToVisible:") [Range]
+               (Range :location (msg u64 storage (sel c"length") []) :length (: 0 u64))))
+        (do)))))
+
+(defn title-of [(tab i64)] (-> (ptr i8))
+  (let [n (unseen tab)]
+    (if (> n 0)
+        (u/append (ns (tab-name tab)) (indexed-string c"  " n c""))
+        (ns (tab-name tab)))))
+
+(defn titled [(title (ptr i8)) (color (ptr i8)) (weight f64)] (-> (ptr i8))
+  (prose/plain title (prose/attributes (ui-font-exact 11.5 weight) color (prose/paragraph 0.0 0.0 0.0))))
+
+;;; Lay out the header: the tabs from the left, with a bar under the shown one, and Clear
+;;; and close on the right.
+(defn place-header! [] (-> void)
+  (let [s (state) w (.width s) (mut x) 10.0]
+    (for [i 0 TABS]
+      (let [b (store/at (.buttons s) i)
+            shown (= i (.shown-tab s))
+            title (titled (title-of i)
+                          (cond (> (unseen i) 0) (theme/ansi 1) shown (tint c"text") :else (tint c"muted"))
+                          (if shown 0.5 0.2))
+            wide (+ (.w (msg Size title (sel c"size") [])) 20.0)]
+        (msg i64 b (sel c"setAttributedTitle:") [(ptr i8)] title)
+        (frame! b (rect (load x) 0.0 wide HEADER))
+        (when shown (frame! (.bar s) (rect (+ (load x) 8.0) 0.0 (- wide 16.0) 2.0)))
+        (set! x (+ (load x) wide))))
+    (msg i64 (.clear s) (sel c"setAttributedTitle:") [(ptr i8)] (titled (ns c"Clear") (tint c"muted") 0.2))
+    (frame! (.clear s) (rect (- w 92.0) 0.0 56.0 HEADER))
+    (frame! (.close s) (rect (- w 34.0) 0.0 26.0 HEADER))
+    (do)))
+
+(defn titles! [] (-> void)
+  (when (and (.open (state)) (not (nil? (.buttons (state))))) (place-header!)))
+
+;;; Put the drawer at the foot of the window, from X, W wide.
+(defn place! [(x f64) (w f64)] (-> void)
+  (let [s (state)]
+    (when (not (nil? (.over s))) (frame! (.over s) (msg Rect (.status s) (sel c"frame") [])))
+    (when (not (nil? (.view s)))
+      (if (.open s)
+          (let [h (.height s)]
+            (set! (.width s) w)
+            (msg i64 (.view s) (sel c"setHidden:") [i8] (: 0 i8))
+            (frame! (.view s) (rect x 0.0 w h))
+            (frame! (.header s) (rect 0.0 (- h HEADER) w HEADER))
+            (frame! (.edge s) (rect 0.0 (- h 1.0) w 1.0))
+            (frame! (.handle s) (rect 0.0 (- h 5.0) w 5.0))
+            (frame! (.scroll s) (rect 0.0 0.0 w (- h HEADER)))
+            (frame! (.empty s) (rect 16.0 (- h HEADER 34.0) (- w 32.0) 20.0))
+            (place-header!)
+            (msg i64 (msg (ptr i8) (.view s) (sel c"window") []) (sel c"invalidateCursorRectsForView:") [(ptr i8)] (.handle s))
+            (do))
+          (do (msg i64 (.view s) (sel c"setHidden:") [i8] (: 1 i8)) (do))))))
+
+(defn apply-theme! [] (-> void)
+  (let [s (state)]
+    (when (not (nil? (.view s)))
+      (theme/background! (.view s) c"terminalBackground")
+      (theme/background! (.header s) c"toolbar")
+      (theme/background! (.edge s) c"border")
+      (theme/background! (.bar s) c"accent")
+      (theme/foreground! (.empty s) c"muted")
+      (msg i64 (.close s) (sel c"setContentTintColor:") [(ptr i8)] (tint c"muted"))
+      (msg i64 (.text s) (sel c"setSelectedTextAttributes:") [(ptr i8)]
+           (let [d (store/dictionary)] (store/put! d c"NSBackgroundColor" (tint c"terminalSelection")) d))
+      (msg i64 (.scroll s) (sel c"setScrollerKnobStyle:") [i64]
+           (if (is? (store/get (theme/current) c"appearance") c"dark") 2 1))
+      (set! (.dirty s) true)
+      (titles!)
+      (render!))))
+
+;;; ---- opening and closing -----------------------------------------------------------------
+
+(defn show! [(tab i64)] (-> void)
+  (let [s (state) was (.open s)]
+    (set! (.open s) true)
+    (set! (.shown-tab s) tab)
+    (set-unseen! tab 0)
+    (when (not was) (set! (.dirty s) true))
+    (if was (do (titles!) (render!)) (moved!))
+    (render!)))
+
+(defn close! [] (-> void)
+  (let [s (state)]
+    (when (.open s)
+      (set! (.open s) false)
+      (let [window (msg (ptr i8) (.view s) (sel c"window") [])]
+        ;; The keyboard goes back to the canvas, not into a hidden drawer.
+        (when (msg i8 (msg (ptr i8) window (sel c"firstResponder") []) (sel c"isKindOfClass:") [(ptr i8)] (class c"NSView"))
+          (when (msg i8 (msg (ptr i8) window (sel c"firstResponder") []) (sel c"isDescendantOf:") [(ptr i8)] (.view s))
+            (msg i8 window (sel c"makeFirstResponder:") [(ptr i8)] (nil))
+            (do))
+          (do)))
+      (moved!))))
+
+;;; Open it at the tab with the latest news, or close it.
+(defn toggle! [] (-> void)
+  (if (.open (state)) (close!) (show! (.last-tab (state)))))
+
+;;; ---- what the person does ----------------------------------------------------------------
+
+(defn picked [(self (ptr i8)) (cmd (ptr i8)) (sender (ptr i8))] (-> void)
+  (show! (msg i64 sender (sel c"tag") [])))
+(defn cleared [(self (ptr i8)) (cmd (ptr i8)) (sender (ptr i8))] (-> void) (clear!))
+(defn closed [(self (ptr i8)) (cmd (ptr i8)) (sender (ptr i8))] (-> void) (close!))
+(defn status-clicked [(self (ptr i8)) (cmd (ptr i8)) (sender (ptr i8))] (-> void) (toggle!))
+
+(defn event-y [(event (ptr i8))] (-> f64) (.y (msg Point event (sel c"locationInWindow") [])))
+
+(defn edge-down [(self (ptr i8)) (cmd (ptr i8)) (event (ptr i8))] (-> void)
+  (let [s (state)] (set! (.drag-from s) (event-y event)) (set! (.drag-height s) (.height s))))
+
+(defn edge-dragged [(self (ptr i8)) (cmd (ptr i8)) (event (ptr i8))] (-> void)
+  (let [s (state)
+        room (.h (msg Rect (msg (ptr i8) (.view s) (sel c"superview") []) (sel c"bounds") []))
+        wanted (+ (.drag-height s) (- (event-y event) (.drag-from s)))]
+    (set! (.height s) (max LOWEST (min wanted (* room 0.75))))
+    (moved!)))
+
+(defn first-mouse [(self (ptr i8)) (cmd (ptr i8)) (event (ptr i8))] (-> i8) (: 1 i8))
+
+(defn edge-cursor [(self (ptr i8)) (cmd (ptr i8))] (-> void)
+  (msg i64 self (sel c"addCursorRect:cursor:") [Rect (ptr i8)]
+       (msg Rect self (sel c"bounds") []) (msg (ptr i8) (class c"NSCursor") (sel c"resizeUpDownCursor") []))
+  (do))
+
+(defn classes! [] (-> void)
+  (when (nil? (class c"LithConsoleDelegate"))
+    (let [cls (objc_allocateClassPair (class c"NSObject") c"LithConsoleDelegate" 0)
+          edge (objc_allocateClassPair (class c"NSView") c"LithConsoleEdge" 0)]
+      (method! cls c"pick:" (p/cast (ptr i8) (fnptr-of picked)) c"v@:@")
+      (method! cls c"clear:" (p/cast (ptr i8) (fnptr-of cleared)) c"v@:@")
+      (method! cls c"close:" (p/cast (ptr i8) (fnptr-of closed)) c"v@:@")
+      (method! cls c"statusClicked:" (p/cast (ptr i8) (fnptr-of status-clicked)) c"v@:@")
+      (objc_registerClassPair cls)
+      (method! edge c"mouseDown:" (p/cast (ptr i8) (fnptr-of edge-down)) c"v@:@")
+      (method! edge c"mouseDragged:" (p/cast (ptr i8) (fnptr-of edge-dragged)) c"v@:@")
+      ;; The edge can be dragged without first bringing the window forward.
+      (method! edge c"acceptsFirstMouse:" (p/cast (ptr i8) (fnptr-of first-mouse)) c"c@:@")
+      (method! edge c"resetCursorRects" (p/cast (ptr i8) (fnptr-of edge-cursor)) c"v@:")
+      (objc_registerClassPair edge)
+      (do))))
+
+(defn flat-button [(parent (ptr i8)) (action (ptr i8)) (tag i64)] (-> (ptr i8))
+  (let [b (u/button parent c"" (rect 0.0 0.0 10.0 HEADER) (.delegate (state)) action tag)]
+    (msg i64 b (sel c"setBordered:") [i8] (: 0 i8))
+    b))
+
+;;; Make the drawer in ROOT, the window's content, hidden. MOVED is called when it opens,
+;;; closes or changes height, for the window to lay itself out again. A click on STATUS,
+;;; the status line, opens it.
+(defn setup! [(root (ptr i8)) (moved (ptr i8)) (status (ptr i8))] (-> void)
+  (classes!)
+  (tabs)
+  (let [s (state)
+        drawer (view root (rect 0.0 0.0 600.0 FIRST-HEIGHT))
+        scroll (new c"NSScrollView")
+        text (msg (ptr i8) (msg (ptr i8) (class c"NSTextView") (sel c"alloc") []) (sel c"initWithFrame:") [Rect] (rect 0.0 0.0 600.0 100.0))]
+    (set! (.delegate s) (new c"LithConsoleDelegate"))
+    (set! (.moved s) moved)
+    (set! (.view s) drawer)
+    (msg i64 drawer (sel c"setHidden:") [i8] (: 1 i8))
+    (msg i64 scroll (sel c"setHasVerticalScroller:") [i8] (: 1 i8))
+    (msg i64 scroll (sel c"setAutohidesScrollers:") [i8] (: 1 i8))
+    (msg i64 scroll (sel c"setDrawsBackground:") [i8] (: 0 i8))
+    (msg i64 scroll (sel c"setBorderType:") [i64] 0)
+    (msg i64 text (sel c"setEditable:") [i8] (: 0 i8))
+    (msg i64 text (sel c"setSelectable:") [i8] (: 1 i8))
+    (msg i64 text (sel c"setDrawsBackground:") [i8] (: 0 i8))
+    (msg i64 text (sel c"setRichText:") [i8] (: 1 i8))
+    (msg i64 text (sel c"setVerticallyResizable:") [i8] (: 1 i8))
+    (msg i64 text (sel c"setHorizontallyResizable:") [i8] (: 0 i8))
+    (msg i64 text (sel c"setAutoresizingMask:") [u64] (: 2 u64))
+    (msg i64 text (sel c"setTextContainerInset:") [Size] (Size :w 10.0 :h 8.0))
+    (msg i64 text (sel c"setMaxSize:") [Size] (Size :w 100000.0 :h 10000000.0))
+    (msg i64 (msg (ptr i8) text (sel c"textContainer") []) (sel c"setWidthTracksTextView:") [i8] (: 1 i8))
+    (msg i64 scroll (sel c"setDocumentView:") [(ptr i8)] text)
+    (msg i64 drawer (sel c"addSubview:") [(ptr i8)] scroll)
+    (set! (.scroll s) scroll) (set! (.text s) text)
+    (release text)
+    (set! (.empty s) (label drawer c"Nothing yet." (rect 0.0 0.0 10.0 20.0) 11.5 true))
+    (msg i64 (.empty s) (sel c"setAutoresizingMask:") [u64] 0)
+    (set! (.header s) (view drawer (rect 0.0 0.0 600.0 HEADER)))
+    (set! (.buttons s) (new c"NSMutableArray"))
+    (for [i 0 TABS]
+      (store/add! (.buttons s) (flat-button (.header s) c"pick:" i))
+      (do))
+    (set! (.bar s) (view (.header s) (rect 0.0 0.0 10.0 2.0)))
+    (set! (.clear s) (flat-button (.header s) c"clear:" 0))
+    (set! (.close s) (flat-button (.header s) c"close:" 0))
+    (msg i64 (.close s) (sel c"setImage:") [(ptr i8)]
+         (msg (ptr i8) (class c"NSImage") (sel c"imageWithSystemSymbolName:accessibilityDescription:") [(ptr i8) (ptr i8)]
+              (ns c"xmark") (ns c"Close the console")))
+    (msg i64 (.close s) (sel c"setToolTip:") [(ptr i8)] (ns c"Close (⌃`)"))
+    (set! (.edge s) (view drawer (rect 0.0 0.0 600.0 1.0)))
+    (set! (.handle s) (class-layer-view drawer (rect 0.0 0.0 600.0 5.0) (class c"LithConsoleEdge") c"CALayer"))
+    ;; A clear button over the status line, the whole of it, takes its clicks.
+    (let [over (u/button (msg (ptr i8) status (sel c"superview") []) c"" (msg Rect status (sel c"frame") []) (.delegate s) c"statusClicked:" 0)]
+      (set! (.status s) status) (set! (.over s) over)
+      (msg i64 over (sel c"setBordered:") [i8] (: 0 i8))
+      (msg i64 over (sel c"setTransparent:") [i8] (: 1 i8))
+      (msg i64 over (sel c"setToolTip:") [(ptr i8)] (ns c"Click for everything Lith has said (⌃`)"))
+      (do))
+    (release scroll)
+    (do)))

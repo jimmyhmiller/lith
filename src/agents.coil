@@ -1,0 +1,414 @@
+(module lith.agents)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.atomic" :as atomic)
+(import "lith.native" :use *)
+(import "lith.util" :as u)
+(import "lith.storage" :as store)
+(import "lith.runtime" :as runtime)
+(import "lith.paths" :as paths)
+(import "lith.child" :as child)
+
+;;; The coding agents on this Mac, and how to set one to work. Which there are
+;;; and which is used most are found out on a thread of their own, because they take starting
+;;; the person's shell and reading their history. The history only says when each was used.
+
+(extern pthread_create :cc (cc/C) [(ptr u64) (ptr i8) (ptr i8) (ptr i8)] (-> i32))
+(extern pthread_detach :cc (cc/C) [u64] (-> i32))
+
+(const SHELL-MILLISECONDS 10000)
+;;; Use counts for this long, in seconds, and no more than this much of a history is read.
+(const RECENT 2592000.0)
+(const HISTORY-BYTES 8388608)
+
+;;; ---- which there are -------------------------------------------------------------------
+
+(defn settings-path [] (-> (ptr i8)) (runtime/join (paths/root) c"agents.json"))
+
+;;; The person's agents.json, or an empty one. Nil if what they have isn't a JSON object.
+(defn settings [] (-> (ptr i8))
+  (if (runtime/exists? (settings-path))
+      (let [saved (u/parse (runtime/read-text (settings-path)))]
+        (if (store/kind? saved c"NSMutableDictionary") saved (nil)))
+      (store/dictionary)))
+
+;;; What an agent can speak. One that says nothing about it prints its answer as plain text.
+(defn known-speech? [(speaks (ptr i8))] (-> bool)
+  (or (= (p/cast i64 speaks) 0) (u/equal? speaks (ns c"text")) (u/equal? speaks (ns c"claude"))
+      (u/equal? speaks (ns c"codex")) (u/equal? speaks (ns c"acp"))))
+
+(defn valid? [(agent (ptr i8))] (-> bool)
+  (and (store/kind? agent c"NSDictionary")
+       (store/kind? (store/get agent c"id") c"NSString")
+       (store/kind? (store/get agent c"name") c"NSString")
+       (store/kind? (store/get agent c"program") c"NSString")
+       (store/kind? (store/get agent c"command") c"NSString")
+       (known-speech? (store/get agent c"speaks"))))
+
+;;; Whether AGENT speaks LANGUAGE. One that doesn't say prints its answer as plain text.
+(defn speaks? [(agent (ptr i8)) (language (ptr i8))] (-> bool)
+  (let [speaks (store/get agent c"speaks")]
+    (if (store/kind? speaks c"NSString") (u/equal? speaks (ns language)) (u/equal? (ns c"text") (ns language)))))
+
+;;; Whether Lith can keep talking to AGENT once it is running.
+(defn talks? [(agent (ptr i8))] (-> bool)
+  (let [speaks (store/get agent c"speaks")]
+    (and (store/kind? speaks c"NSString") (not (u/equal? speaks (ns c"text"))))))
+
+(defn find [(agents (ptr i8)) (id (ptr i8))] (-> (ptr i8))
+  (let [(mut found) (nil)]
+    (for [i 0 (store/count agents)]
+      (when (u/equal? (store/get (store/at agents i) c"id") id) (set! found (store/at agents i))))
+    (load found)))
+
+;;; OWN agents, then the BUILTIN ones they don't replace by having the same id.
+(defn combined [(own (ptr i8)) (builtin (ptr i8))] (-> (ptr i8))
+  (let [all (store/array)]
+    (for [i 0 (store/count own)]
+      (when (valid? (store/at own i)) (store/add! all (store/at own i)) (do)))
+    (for [i 0 (store/count builtin)]
+      (let [agent (store/at builtin i)]
+        (when (= (p/cast i64 (find all (store/get agent c"id"))) 0) (store/add! all agent) (do))))
+    all))
+
+(defn word? [(text (ptr i8))] (-> bool)
+  (let [odd (msg (ptr i8) (msg (ptr i8) (class c"NSCharacterSet") (sel c"characterSetWithCharactersInString:") [(ptr i8)]
+                               (ns c"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-/+~"))
+                 (sel c"invertedSet") [])]
+    (and (> (msg u64 text (sel c"length") []) (: 0 u64))
+         (= (.location (msg Range text (sel c"rangeOfCharacterFromSet:") [(ptr i8)] odd)) (: 9223372036854775807 u64)))))
+
+(defn contains? [(text (ptr i8)) (part (ptr i8))] (-> bool)
+  (!= (msg i8 text (sel c"containsString:") [(ptr i8)] (ns part)) (: 0 i8)))
+
+;;; Bytes as text a character each, which no bytes can fail to be. Only ASCII is looked for.
+(defn text-of [(data (ptr i8))] (-> (ptr i8))
+  (msg (ptr i8) (msg (ptr i8) (msg (ptr i8) (class c"NSString") (sel c"alloc") [])
+                     (sel c"initWithData:encoding:") [(ptr i8) u64] data (: 5 u64))
+       (sel c"autorelease") []))
+
+;;; What SCRIPT prints, up to lith-done:. Gives up on a shell that takes too long to start.
+(defn ask-shell [(script (ptr i8))] (-> (ptr i8))
+  (let [out (msg (ptr i8) (class c"NSMutableData") (sel c"data") [])
+        shell (child/start! script (nil) false)
+        deadline (+ (CACurrentMediaTime) (/ (p/cast f64 SHELL-MILLISECONDS) 1000.0))]
+    (when (!= (p/cast i64 shell) 0)
+      (while (and (child/wait! shell (p/cast i32 (* 1000.0 (- deadline (CACurrentMediaTime)))))
+                  (child/drain! (.output shell) out)
+                  ;; Something the shell started may hold the pipe open after it.
+                  (not (contains? (text-of out) c"lith-done:")))
+        (do))
+      (child/free! shell))
+    (text-of out)))
+
+;;; The AGENTS whose program the person's shell can find.
+(defn installed [(agents (ptr i8))] (-> (ptr i8))
+  (let [script (msg (ptr i8) (class c"NSMutableString") (sel c"string") [])
+        found (store/array)]
+    (for [i 0 (store/count agents)]
+      (let [program (store/get (store/at agents i) c"program")]
+        (when (word? program)
+          (msg i64 script (sel c"appendString:") [(ptr i8)]
+               (u/append (u/append (ns c"command -v ") program)
+                         (u/append (u/append (ns c" >/dev/null 2>&1 && echo lith-has:") program) (ns c":;\n"))))
+          (do))))
+    (msg i64 script (sel c"appendString:") [(ptr i8)] (ns c"echo lith-done:\n"))
+    (let [said (ask-shell script)]
+      (for [i 0 (store/count agents)]
+        (let [agent (store/at agents i)
+              mark (u/append (u/append (ns c"lith-has:") (store/get agent c"program")) (ns c":"))]
+          (when (contains? said (utf8 mark))
+            (store/add! found agent)
+            (do)))))
+    found))
+
+;;; ---- which is used ----------------------------------------------------------------------
+
+;;; How many of LINES, each a JSON object, have a time under KEY no earlier than SINCE. Times
+;;; are seconds or milliseconds since 1970.
+(defn uses-since [(lines (ptr i8)) (key (ptr i8)) (since f64)] (-> i64)
+  (let [(mut uses) 0]
+    (for [i 0 (store/count lines)]
+      (let [pool (new c"NSAutoreleasePool")
+            entry (u/parse (store/at lines i))]
+        (when (and (store/kind? entry c"NSDictionary") (store/numeric? entry key))
+          (let [time (store/value entry key)]
+            (when (>= (if (> time 100000000000.0) (/ time 1000.0) time) since)
+              (set! uses (+ (load uses) 1)))))
+        (release pool)))
+    (load uses)))
+
+(defn history-lines [(path (ptr i8))] (-> (ptr i8))
+  (let [file (msg (ptr i8) (class c"NSFileHandle") (sel c"fileHandleForReadingAtPath:") [(ptr i8)]
+                  (msg (ptr i8) path (sel c"stringByExpandingTildeInPath") []))]
+    (if (= (p/cast i64 file) 0)
+        (store/array)
+        (let [size (p/cast i64 (msg u64 file (sel c"seekToEndOfFile") []))]
+          (msg i64 file (sel c"seekToFileOffset:") [u64] (p/cast u64 (if (> size HISTORY-BYTES) (- size HISTORY-BYTES) 0)))
+          ;; Starting part of the way in can split a character, and only the times matter.
+          (let [data (msg (ptr i8) file (sel c"readDataToEndOfFile") [])]
+            (msg i64 file (sel c"closeFile") [])
+            (msg (ptr i8) (text-of data) (sel c"componentsSeparatedByString:") [(ptr i8)] (ns c"\n")))))))
+
+(defn uses [(agent (ptr i8)) (since f64)] (-> i64)
+  (let [history (store/get agent c"history")]
+    (if (and (store/kind? history c"NSDictionary")
+             (store/kind? (store/get history c"file") c"NSString")
+             (store/kind? (store/get history c"time") c"NSString"))
+        (uses-since (history-lines (store/get history c"file")) (utf8 (store/get history c"time")) since)
+        0)))
+
+;;; What is wrong with the person's agents.json, or null.
+(defn problem [] (-> (ptr i8))
+  (let [own (settings) agents (store/get own c"agents") (mut bad) false]
+    (when (store/kind? agents c"NSArray")
+      (for [i 0 (store/count agents)] (when (not (valid? (store/at agents i))) (set! bad true))))
+    (cond (= (p/cast i64 own) 0) c"agents.json is not valid JSON."
+          (and (!= (p/cast i64 agents) 0) (not (store/kind? agents c"NSArray"))) c"In agents.json, \"agents\" is not a list."
+          (load bad) c"An agent in agents.json is missing its id, name, program or command, or speaks something Lith doesn't know."
+          :else (p/cast (ptr i8) 0))))
+
+;;; AGENTS in the order to offer them: the one the person CHOSE, then the most used first.
+(defn ranked [(agents (ptr i8)) (chosen (ptr i8))] (-> (ptr i8))
+  (let [left (msg (ptr i8) (class c"NSMutableArray") (sel c"arrayWithArray:") [(ptr i8)] agents)
+        order (store/array)]
+    (while (> (store/count left) 0)
+      (let [(mut best) 0]
+        (for [i 1 (store/count left)]
+          (let [one (store/at left i) other (store/at left (load best))]
+            (when (and (not (u/equal? (store/get other c"id") chosen))
+                       (or (u/equal? (store/get one c"id") chosen)
+                           (> (store/value one c"uses") (store/value other c"uses"))))
+              (set! best i))))
+        (store/add! order (store/at left (load best)))
+        (msg i64 left (sel c"removeObjectAtIndex:") [u64] (p/cast u64 (load best)))
+        (do)))
+    order))
+
+;;; ---- finding out, off the main thread ----------------------------------------------------
+
+(defstruct State
+  [(wake (ptr i8))
+   ;; The installed agents with how often each is used, made by the thread and taken by the
+   ;; main one.
+   (found i64)
+   (known (ptr i8))
+   (searching bool)
+   (searched-at f64)
+   (builtin (ptr i8))
+   (stamp f64)])
+
+(defn state [] (-> (ptr State)) (p/alloc-static State))
+
+(defn search-main [(argument (ptr i8))] (-> (ptr i8))
+  (let [pool (new c"NSAutoreleasePool")
+        candidates argument
+        agents (installed candidates)
+        counted (new c"NSMutableArray")
+        since (- (msg f64 (msg (ptr i8) (class c"NSDate") (sel c"date") []) (sel c"timeIntervalSince1970") []) RECENT)]
+    (for [i 0 (store/count agents)]
+      (let [agent (msg (ptr i8) (class c"NSMutableDictionary") (sel c"dictionaryWithDictionary:") [(ptr i8)] (store/at agents i))]
+        (store/put! agent c"uses" (store/number (p/cast f64 (uses agent since))))
+        (store/add! counted agent)
+        (do)))
+    (release candidates)
+    (atomic/store (mut (.found (state))) (p/cast i64 counted))
+    (release pool)
+    (p/call-ptr (p/cast (fnptr (cc/C) [] void) (.wake (state))))
+    (p/cast (ptr i8) 0)))
+
+(export-c [search-main :as "lith_agents_search"])
+
+(defn settings-stamp [] (-> f64)
+  (msg f64 (store/get (msg (ptr i8) (runtime/files) (sel c"attributesOfItemAtPath:error:") [(ptr i8) (ptr i8)] (settings-path) (nil))
+                      c"NSFileModificationDate")
+       (sel c"timeIntervalSince1970") []))
+
+(defn search! [] (-> void)
+  (let [s (state) own (settings) (mut thread) (zeroed u64)]
+    (when (not (.searching s))
+      (set! (.searched-at s) (CACurrentMediaTime))
+      (set! (.stamp s) (settings-stamp))
+      (when (= (pthread_create (mut thread) (p/cast (ptr i8) 0) (p/cast (ptr i8) (fnptr-of search-main))
+                               (u/retain (combined (if (store/kind? (store/get own c"agents") c"NSArray") (store/get own c"agents") (store/array))
+                                   (.builtin s))))
+               (: 0 i32))
+        (pthread_detach (load thread))
+        (set! (.searching s) true)))))
+
+;;; Start finding out. WAKE is called, on another thread, when it is known.
+(defn setup! [(wake (ptr i8))] (-> void)
+  (let [s (state) catalog (u/parse (runtime/read-text (runtime/resource c"config/agents.json")))]
+    (when (= (store/count (store/get catalog c"agents")) 0) (panic "config/agents.json is missing or damaged"))
+    (set! (.wake s) wake)
+    (set! (.builtin s) (u/retain (store/get catalog c"agents")))
+    (search!)))
+
+;;; Take what a search found. True when that has just changed what is known.
+(defn pump! [] (-> bool)
+  (let [s (state) found (p/cast (ptr i8) (atomic/read (mut (.found s))))]
+    (if (= (p/cast i64 found) 0)
+        false
+        (do
+          (atomic/store (mut (.found s)) 0)
+          (release (.known s))
+          (set! (.known s) found)
+          (set! (.searching s) false)
+          true))))
+
+(defn known? [] (-> bool) (!= (p/cast i64 (.known (state))) 0))
+
+;;; Whether a search is under way, so that what is known may be about to change.
+(defn searching? [] (-> bool) (.searching (state)))
+
+;;; Look again if agents.json has changed since the last search. True if it has.
+(defn notice-settings! [] (-> bool)
+  (let [changed (!= (settings-stamp) (.stamp (state)))]
+    (when changed (search!))
+    changed))
+
+;;; Look again if agents.json has changed, or it has been a while, for an agent installed or
+;;; taken up since.
+(defn refresh! [] (-> void)
+  (when (or (> (- (CACurrentMediaTime) (.searched-at (state))) 300.0)
+            (!= (settings-stamp) (.stamp (state))))
+    (search!)))
+
+;;; The installed agents, the one to use first. Empty until the first search is done.
+(defn available [] (-> (ptr i8))
+  (if (known?) (ranked (.known (state)) (store/get (settings) c"use")) (store/array)))
+
+;;; The most used of them, whatever the person chose, or nil.
+(defn most-used [] (-> (ptr i8))
+  (let [all (if (known?) (ranked (.known (state)) (nil)) (store/array))]
+    (if (> (store/count all) 0) (store/at all 0) (nil))))
+
+;;; The agent ID, or the one to use if ID is nil. Nil if there is none.
+(defn pick [(id (ptr i8))] (-> (ptr i8))
+  (let [all (available)]
+    (cond (store/kind? id c"NSString") (find all id)
+          (> (store/count all) 0) (store/at all 0)
+          :else (nil))))
+
+(defn chosen [] (-> (ptr i8)) (store/get (settings) c"use"))
+
+(defn save! [(own (ptr i8))] (-> bool)
+  (let [data (msg (ptr i8) (class c"NSJSONSerialization") (sel c"dataWithJSONObject:options:error:")
+                  [(ptr i8) u64 (ptr i8)] own (: 11 u64) (nil))]
+    (!= (msg i8 data (sel c"writeToFile:atomically:") [(ptr i8) i8] (settings-path) (: 1 i8)) (: 0 i8))))
+
+;;; The person's agents.json, made with an example in it if there is none yet.
+(defn settings-file! [] (-> (ptr i8))
+  (when (not (runtime/exists? (settings-path)))
+    (runtime/copy! (runtime/resource c"config/agents-example.json") (settings-path)) (do))
+  (settings-path))
+
+;;; Always use agent ID, or with nil the most used. False if it couldn't be saved.
+(defn choose! [(id (ptr i8))] (-> bool)
+  (let [own (settings)]
+    (and (!= (p/cast i64 own) 0)
+         (do
+           (if (= (p/cast i64 id) 0)
+               (do (msg i64 own (sel c"removeObjectForKey:") [(ptr i8)] (ns c"use")) (do))
+               (do (store/put! own c"use" id) (do)))
+           (save! own)))))
+
+;;; ---- setting one to work ------------------------------------------------------------------
+
+(defn replaced [(text (ptr i8)) (from (ptr i8)) (to (ptr i8))] (-> (ptr i8))
+  (msg (ptr i8) text (sel c"stringByReplacingOccurrencesOfString:withString:") [(ptr i8) (ptr i8)] (ns from) to))
+
+;;; TEXT as one word to any of sh, bash, zsh and fish. Only fish reads a backslash inside
+;;; single quotes.
+(defn quoted [(text (ptr i8)) (fish bool)] (-> (ptr i8))
+  (let [plain (if fish (replaced text c"\\" (ns c"\\\\")) text)]
+    (u/append (u/append (ns c"'") (replaced plain c"'" (ns c"'\"'\"'"))) (ns c"'"))))
+
+;;; TEMPLATE with each {name} replaced by the quoted value VALUES has for it. A value is
+;;; never itself searched for names.
+(defn filled [(template (ptr i8)) (values (ptr i8)) (fish bool)] (-> (ptr i8))
+  (let [out (msg (ptr i8) (class c"NSMutableString") (sel c"string") [])
+        parts (msg (ptr i8) template (sel c"componentsSeparatedByString:") [(ptr i8)] (ns c"{"))]
+    (msg i64 out (sel c"appendString:") [(ptr i8)] (store/at parts 0))
+    (for [i 1 (store/count parts)]
+      (let [part (store/at parts i)
+            end (.location (msg Range part (sel c"rangeOfString:") [(ptr i8)] (ns c"}")))
+            closed (!= end (: 9223372036854775807 u64))
+            value (if closed (store/get values (utf8 (msg (ptr i8) part (sel c"substringToIndex:") [u64] end))) (nil))]
+        (if (= (p/cast i64 value) 0)
+            (do (msg i64 out (sel c"appendString:") [(ptr i8)] (u/append (ns c"{") part)) (do))
+            (do
+              (msg i64 out (sel c"appendString:") [(ptr i8)] (quoted value fish))
+              (msg i64 out (sel c"appendString:") [(ptr i8)]
+                   (msg (ptr i8) part (sel c"substringFromIndex:") [u64] (+ end (: 1 u64))))
+              (do)))))
+    out))
+
+;;; What an agent that isn't given the guide itself is told.
+(defn instructions [(guide (ptr i8))] (-> (ptr i8))
+  (u/append (u/append (ns c"You are running inside the app Lith, in a small panel where the person reads what you say and can reply. If what you are asked for involves Lith, its panes, plugins, extensions, widgets or themes, first read ") guide) (ns c".")))
+
+;;; What an agent's script prints before the agent itself says anything.
+(defn mark [] (-> (ptr i8)) (ns c"lith-agent-starts:\n"))
+
+;;; The shell script that runs AGENT to do what PROMPT says, in the conversation SESSION if
+;;; that isn't nil. An agent Lith talks to reads its requests from descriptor 3.
+(defn script [(agent (ptr i8)) (prompt (ptr i8)) (guide (ptr i8)) (plugins (ptr i8)) (session (ptr i8)) (shell (ptr i8))] (-> (ptr i8))
+  (let [fish (u/equal? (msg (ptr i8) shell (sel c"lastPathComponent") []) (ns c"fish"))
+        values (store/dictionary)
+        resume (store/get agent c"resume")
+        resuming (and (store/kind? session c"NSString") (store/kind? resume c"NSString"))
+        (mut command) (store/get agent c"command")]
+    (store/put! values c"prompt" prompt)
+    (store/put! values c"guide" guide)
+    (store/put! values c"plugins" plugins)
+    (store/put! values c"instructions" (instructions guide))
+    (store/put! values c"request" (u/append (u/append prompt (ns c"\n\n")) (instructions guide)))
+    (when resuming
+      (store/put! values c"session" session)
+      (set! command (u/append (u/append (load command) (ns c" ")) resume)))
+    (let [filled (u/append (ns c"printf '\\nlith-agent-starts:\\n'\n") (filled (load command) values fish))]
+      (cond (not (talks? agent)) filled
+            fish (u/append (u/append (ns c"begin\n") filled) (ns c"\nend <&3"))
+            :else (u/append (u/append (ns c"{\n") filled) (ns c"\n} <&3"))))))
+
+;;; Where an agent keeps the plugins it makes.
+(defn plugins-directory! [] (-> (ptr i8))
+  (let [path (msg (ptr i8) (ns c"~/.lith/plugins") (sel c"stringByExpandingTildeInPath") [])]
+    (runtime/make-dir! path)
+    path))
+
+(defn command-line [] (-> (ptr i8))
+  (let [bundled (msg (ptr i8) (msg (ptr i8) (class c"NSBundle") (sel c"mainBundle") [])
+                     (sel c"pathForAuxiliaryExecutable:") [(ptr i8)] (ns c"lith-cli"))]
+    (if (= (p/cast i64 bundled) 0) (runtime/development-path c"build/lith") bundled)))
+
+;;; A path as a shell command in the guide can use it, whatever is in it.
+(defn shell-path [(path (ptr i8))] (-> (ptr i8)) (if (word? path) path (quoted path false)))
+
+;;; Where Lith keeps what it tells agents about itself.
+(defn guide-path [] (-> (ptr i8)) (runtime/join (paths/root) c"agent-guide.md"))
+
+;;; Write what an agent should know about Lith, with this Lith's own paths in it. Its path,
+;;; or nil.
+(defn write-guide! [] (-> (ptr i8))
+  (let [(mut text) (runtime/read-text (runtime/resource c"config/agent-guide.md"))
+        path (guide-path)
+        names [c"{lith}" c"{docs}" c"{sdk}" c"{plugins}" c"{data}"]
+        values [(command-line) (runtime/resource c"docs") (runtime/resource c"sdk") (plugins-directory!) (paths/root)]]
+    (if (= (p/cast i64 (load text)) 0)
+        (nil)
+        (do
+          (for [i 0 5] (set! text (replaced (load text) (get names i) (shell-path (get values i)))))
+          (if (!= (msg i8 (load text) (sel c"writeToFile:atomically:encoding:error:") [(ptr i8) i8 u64 (ptr i8)]
+                       path (: 1 i8) (: 4 u64) (nil)) (: 0 i8))
+              path
+              (nil))))))
+
+;;; A short name for a conversation that starts with PROMPT.
+(defn title [(prompt (ptr i8))] (-> (ptr i8))
+  (let [line (replaced prompt c"\n" (ns c" "))
+        long (> (msg u64 line (sel c"length") []) (: 60 u64))
+        ;; Not in the middle of a character made of several.
+        end (if long (.location (msg Range line (sel c"rangeOfComposedCharacterSequenceAtIndex:") [u64] (: 59 u64))) (: 0 u64))]
+    (if long (u/append (msg (ptr i8) line (sel c"substringToIndex:") [u64] end) (ns c"…")) line)))

@@ -1,0 +1,142 @@
+(module lith.instance)
+(import "lith.native" :use *)
+(import "lith.util" :as u)
+(import "lith.storage" :as store)
+(import "lith.paths" :as paths)
+(import "lith.runtime" :as runtime)
+(import "lith.cli-client" :as client)
+(import "lith.session.transport" :as transport)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+;;; One Lith has a data directory at a time, and opening a second always ends with a Lith on
+;;; screen. If the first is this same build, it comes forward. If it is another build, has
+;;; lost its windows or doesn't answer, it is made to quit and this one takes its place.
+;;; Nothing is lost by that: it saves as it quits, and terminals run in their own processes.
+
+(extern _dyld_get_image_header :cc (cc/C) [u32] (-> (ptr i8)))
+(extern getsectiondata :cc (cc/C) [(ptr i8) (ptr i8) (ptr i8) (ptr u64)] (-> (ptr i8)))
+(extern CC_SHA256 :cc (cc/C) [(ptr i8) u32 (ptr i8)] (-> (ptr i8)))
+(extern kill :cc (cc/C) [i32 i32] (-> i32))
+(extern getpid :cc (cc/C) [] (-> i32))
+(extern snprintf :cc (cc/C) [(ptr i8) u64 (ptr i8) ...] (-> i32))
+(extern usleep :cc (cc/C) [u32] (-> i32))
+
+;;; How long the other Lith has to answer, and then to quit. Opening a terminal can hold it up
+;;; for 6 s, and extensions have 4 s to finish when it quits.
+(const PATIENCE 12.0)
+
+;;; ---- which build this is ----------------------------------------------------------
+
+;;; The running code and its constants, as text. The linker's own identifier won't do: it
+;;; changes with the file's name, and `coil run` uses a new name each time.
+(defn build-id [] (-> (ptr i8))
+  (let [(mut digests) (zeroed (array i8 128))
+        (mut text) (zeroed (array i8 65))
+        out (p/cast (ptr i8) (mut digests))
+        hex (p/cast (ptr i8) (mut text))
+        sections [c"__text" c"__const" c"__cstring"]]
+    (for [i 0 3]
+      (let [(mut size) (: 0 u64)
+            bytes (getsectiondata (_dyld_get_image_header (: 0 u32)) c"__TEXT" (get sections i) (mut size))]
+        (when (!= (p/cast i64 bytes) 0)
+          (CC_SHA256 bytes (p/cast u32 size) (index out (* i 32))) (do))))
+    (CC_SHA256 out (: 96 u32) (index out 96))
+    (for [i 0 32]
+      (snprintf (index hex (* i 2)) (: 3 u64) c"%02x" (p/cast i32 (p/cast u8 (load (index out (+ 96 i)))))))
+    (ns hex)))
+
+;;; ---- the other Lith ----------------------------------------------------------------
+
+;;; Whether PID has the lock's file open, so that a number from a Lith long gone, which may be
+;;; any process's by now, is not taken for the one that has the lock.
+(defn has-lock-open? [(pid i32)] (-> bool)
+  (let [(mut pids) (zeroed (array i32 64))
+        n (runtime/users! (paths/lock-file) (mut pids))
+        (mut found) false]
+    (for [i 0 n]
+      (when (= (get pids i) pid) (set! found true)))
+    (and found (> pid (: 0 i32)) (!= pid (getpid)))))
+
+;;; The process that has the lock: the one written in its file, or PEER, the one answering on
+;;; the control socket, for a build that didn't write it. 0 if neither has it.
+(defn holder [(peer i32)] (-> i32)
+  (let [written (paths/lock-holder)]
+    (cond (has-lock-open? written) written
+          (has-lock-open? peer) peer
+          :else (: 0 i32))))
+
+(defn running-app [(pid i32)] (-> (ptr i8))
+  (msg (ptr i8) (class c"NSRunningApplication") (sel c"runningApplicationWithProcessIdentifier:") [i32] pid))
+
+(defn request [(op (ptr i8))] (-> (ptr i8))
+  (let [d (store/dictionary)] (store/put! d c"op" (ns op)) d))
+
+(defn show-request [] (-> (ptr i8))
+  (let [d (request c"show")] (store/put! d c"build" (build-id)) d))
+
+(defn quit-request [] (-> (ptr i8))
+  (let [d (request c"action")] (store/put! d c"tag" (store/number 99.0)) d))
+
+;;; ---- claiming the data directory ------------------------------------------------------
+
+;;; MINE: go on and open. SHOWN: the other Lith is now in front. UNLOCKED: go on, but nothing
+;;; keeps a second Lith out, because the lock can't be used where the data is.
+(defsum Claim (Mine) (Shown) (Unlocked))
+
+;;; Ask the Lith that answers on FD to come forward, or to quit if it isn't one that can. True
+;;; once it is in front. ASKED is set once it has been asked to quit.
+(defn meet! [(fd i32) (seconds f64) (asked (mut bool))] (-> bool)
+  ;; macOS forgets an app that outlives the login session it was opened in. It has no windows
+  ;; to show, though it runs and answers as before.
+  (let [app (running-app (transport/peer-pid fd))
+        known (!= (p/cast i64 app) 0)
+        reply (client/exchange! fd (if known (show-request) (quit-request)) seconds)
+        answered (!= (p/cast i64 reply) 0)]
+    (if (and known answered (store/flag? (u/parse reply) c"shown"))
+        (do (msg i8 app (sel c"activateWithOptions:") [u64] (: 3 u64)) true)
+        (do
+          (when (and known answered)
+            (let [again (client/connect)]
+              (when (>= again (: 0 i32)) (client/exchange! again (quit-request) 1.0) (do))))
+          (set! asked answered)
+          false))))
+
+;;; A Lith that is still starting has the lock and doesn't answer yet, so one that can't be
+;;; reached is tried again until its time is up. Then it is killed, unless another has taken
+;;; the lock from it meanwhile, which gets time of its own.
+(defn claim! [] (-> Claim)
+  (let [(mut since) (CACurrentMediaTime)
+        (mut asked) false
+        (mut peer) (: -1 i32)
+        (mut written) (paths/lock-holder)]
+    (block :claimed
+      (while true
+        (match (paths/lock!)
+          (paths/Held [] (return-from :claimed (Mine)))
+          (paths/Unusable [] (return-from :claimed (Unlocked)))
+          (paths/Taken [] (do)))
+        (let [pool (new c"NSAutoreleasePool")
+              left (- (+ since PATIENCE) (CACurrentMediaTime))]
+          (when (and (> left 0.0) (not asked))
+            (let [fd (client/connect)]
+              (when (>= fd (: 0 i32))
+                (set! peer (transport/peer-pid fd))
+                (when (meet! fd left (mut asked))
+                  (release pool)
+                  (return-from :claimed (Shown)))
+                (when asked (set! since (CACurrentMediaTime))))))
+          (when (> (- (CACurrentMediaTime) since) PATIENCE)
+            (let [pid (holder peer)]
+              (when (= written (paths/lock-holder))
+                (transport/log! c"instance killed pid=%ld asked-to-quit=%ld" (p/cast i64 pid) (if asked 1 0) 0 0)
+                (when (or (= pid (: 0 i32)) (< (kill pid (: 9 i32)) (: 0 i32)))
+                  (release pool)
+                  (return-from :claimed (Unlocked))))
+              (set! since (CACurrentMediaTime))
+              (set! asked false)
+              (set! peer (: -1 i32))
+              (set! written (paths/lock-holder))))
+          (release pool))
+        (usleep (: 50000 u32)))
+      (unreachable))))

@@ -1,0 +1,114 @@
+(module lith.layout)
+(import "lith.native" :use *)
+(import "lith.util" :as u)
+(import "lith.storage" :as store)
+(import "lith.paths" :as paths)
+(import "lith.projects" :as projects)
+(import "lith.runtime" :as runtime)
+(import "lith.session.transport" :as transport)
+(import "lith.validation" :as validation)
+(import "coil.primitive" :as p)
+
+;;; The saved layout, whatever state its file is in. A file that can't be used as it is gets
+;;; set aside, never written over, and the best of what is left is opened instead.
+
+(defn nil? [(object (ptr i8))] (-> bool) (= (p/cast i64 object) 0))
+
+;;; The layout in FILE, converted to version 3 if it is an older one. Nil if FILE isn't JSON.
+(defn read [(file (ptr i8))] (-> (ptr i8))
+  (let [data (msg (ptr i8) (class c"NSData") (sel c"dataWithContentsOfFile:") [(ptr i8)] file)
+        ;; NSJSONReadingMutableContainers
+        saved (if (nil? data) (nil)
+                  (msg (ptr i8) (class c"NSJSONSerialization") (sel c"JSONObjectWithData:options:error:")
+                       [(ptr i8) u64 (ptr i8)] data (: 1 u64) (nil)))]
+    (when (and (not (nil? saved)) (validation/valid-v1? saved)) (projects/migrate! saved) (do))
+    (when (and (not (nil? saved)) (validation/valid-v2? saved)) (projects/migrate-v2! saved) (do))
+    saved))
+
+(defn usable? [(saved (ptr i8))] (-> bool)
+  (and (not (nil? saved)) (validation/valid? saved)))
+
+;;; SAVED without what makes it invalid: panes that can't be opened, and references to
+;;; projects that aren't there. Nil if its workspaces or projects themselves are wrong.
+(defn mended [(saved (ptr i8))] (-> (ptr i8))
+  (if (not (and (store/kind? saved c"NSDictionary")
+                (store/kind? (store/get saved c"projects") c"NSArray")
+                (store/kind? (store/get saved c"workspaces") c"NSArray")))
+      (nil)
+      (let [all (store/get saved c"projects")
+            spaces (store/get saved c"workspaces")
+            panes (store/get saved c"panes")
+            kept (store/array)]
+        (for [i 0 (store/count panes)]
+          (store/add! kept (store/at panes i))
+          ;; One at a time, so that only a pane that is wrong, or has another's id, is dropped.
+          (when (not (validation/panes-valid? kept c"project" (store/count all)))
+            (msg i64 kept (sel c"removeLastObject") []) (do)))
+        (store/put! saved c"panes" kept)
+        (for [i 0 (store/count spaces)]
+          (let [space (store/at spaces i)]
+            (when (store/kind? space c"NSDictionary")
+              (let [hidden (store/get space c"hidden") still (store/array) active (store/get space c"active")]
+                (for [j 0 (store/count hidden)]
+                  (when (validation/owned-by? all space (store/at hidden j)) (store/add! still (store/at hidden j)) (do)))
+                (store/put! space c"hidden" still)
+                (when (and (not (nil? active)) (not (validation/owned-by? all space active)))
+                  (msg i64 space (sel c"removeObjectForKey:") [(ptr i8)] (ns c"active")) (do))))))
+        (when (not (validation/integer? saved c"workspace" 0.0 (p/cast f64 (- (store/count spaces) 1))))
+          (store/put! saved c"workspace" (store/number 0.0)) (do))
+        (when (not (validation/valid? saved)) (store/put! saved c"selected" (store/number -1.0)) (do))
+        (if (validation/valid? saved) saved (nil)))))
+
+;;; Move FILE to a name of its own beside it, starting with NAME and then the time. If it can't
+;;; be moved it is copied.
+(defn set-aside! [(file (ptr i8)) (name (ptr i8))] (-> void)
+  (let [format (new c"NSDateFormatter")]
+    (msg i64 format (sel c"setDateFormat:") [(ptr i8)] (ns c"yyyy-MM-dd-HHmmss"))
+    (let [time (msg (ptr i8) format (sel c"stringFromDate:") [(ptr i8)] (msg (ptr i8) (class c"NSDate") (sel c"date") []))
+          name (u/append (u/append (ns name) time) (ns c".json"))
+          to (runtime/join (paths/root) (utf8 name))
+          moved (!= (msg i8 (runtime/files) (sel c"moveItemAtPath:toPath:error:") [(ptr i8) (ptr i8) (ptr i8)] file to (nil)) (: 0 i8))]
+      (when (not moved) (runtime/copy! file to) (do))
+      (transport/log! c"layout set-aside moved=%ld to=%s" (if moved 1 0) (p/cast i64 (utf8 name)) 0 0)
+      (release format))))
+
+;;; What was opened: the layout as saved or none yet, the one saved before it, what could be
+;;; kept of either, or a new one though there was a file.
+(defsum Source (Saved) (Previous) (Mended) (Fresh))
+
+(defstruct Opened [(layout (ptr i8)) (source Source)])
+
+;;; The layout to open, which is nil for a new one.
+(defn open! [] (-> Opened)
+  (let [file (store/path)
+        older (runtime/join (paths/root) c"layout.previous.json")]
+    (if (not (runtime/exists? file))
+        (Opened :layout (nil) :source (Saved))
+        (let [saved (read file)]
+          (if (usable? saved)
+              (Opened :layout saved :source (Saved))
+              (let [previous (read older)]
+                (set-aside! file c"layout.damaged-")
+                (if (usable? previous)
+                    (Opened :layout previous :source (Previous))
+                    (let [first (mended saved)
+                          kept (if (nil? first) (mended previous) first)]
+                      ;; Saving would write over this one too.
+                      (when (runtime/exists? older) (set-aside! older c"layout.previous-damaged-"))
+                      (Opened :layout kept :source (if (nil? kept) (Fresh) (Mended)))))))))))
+
+;;; What to tell the user about SOURCE, short enough for the sidebar, or nil.
+(defn notice [(source Source)] (-> (ptr i8))
+  (match source
+    (Saved [] (nil))
+    (Previous [] c"Restored your last layout")
+    (Mended [] c"Left out damaged panes")
+    (Fresh [] c"Couldn't read your layout")))
+
+;;; The rest of it.
+(defn details [(source Source)] (-> (ptr i8))
+  (match source
+    (Saved [] (nil))
+    (Previous [] c"The saved layout was damaged, so this is the one saved before it. The damaged file is kept, as layout.damaged, in Lith's folder.")
+    (Mended [] c"The saved layouts were damaged. This is all that could be read in them. The damaged files are kept, as layout.damaged, in Lith's folder.")
+    (Fresh [] c"The saved layouts couldn't be read, so this is a new one. The damaged files are kept, as layout.damaged, in Lith's folder.")))

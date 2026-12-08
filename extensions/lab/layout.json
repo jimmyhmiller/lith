@@ -1,0 +1,170 @@
+{
+  "route": [
+    {
+      "key": "path",
+      "title": "Routes",
+      "x": 16,
+      "y": 16,
+      "width": 380,
+      "height": 80,
+      "role": "route"
+    },
+    {
+      "key": "controller",
+      "title": "Route handler",
+      "x": 16,
+      "y": 108,
+      "width": 380,
+      "height": 144,
+      "role": "route",
+      "language": "js"
+    },
+    {
+      "key": "model",
+      "title": "Collection model",
+      "x": 16,
+      "y": 264,
+      "width": 380,
+      "height": 156,
+      "role": "model",
+      "language": "json"
+    },
+    {
+      "key": "page",
+      "title": "Page template",
+      "x": 16,
+      "y": 432,
+      "width": 380,
+      "height": 112,
+      "role": "template",
+      "language": "html"
+    },
+    {
+      "key": "layout",
+      "title": "Layout template",
+      "x": 16,
+      "y": 556,
+      "width": 380,
+      "height": 140,
+      "role": "template",
+      "language": "html"
+    },
+    {
+      "key": "preview",
+      "title": "Rendered page",
+      "x": 410,
+      "y": 16,
+      "width": 380,
+      "height": 368,
+      "role": "preview"
+    },
+    {
+      "key": "data",
+      "title": "Response model",
+      "x": 410,
+      "y": 396,
+      "width": 380,
+      "height": 160,
+      "role": "result"
+    }
+  ],
+  "query": [
+    {
+      "key": "expression",
+      "title": "Query expression",
+      "x": 16,
+      "y": 16,
+      "width": 372,
+      "height": 166,
+      "role": "route",
+      "language": "js"
+    },
+    {
+      "key": "dataset",
+      "title": "Specimens",
+      "x": 16,
+      "y": 194,
+      "width": 372,
+      "height": 178,
+      "role": "model",
+      "language": "json"
+    },
+    {
+      "key": "sql",
+      "title": "Generated SQL",
+      "x": 16,
+      "y": 384,
+      "width": 372,
+      "height": 140,
+      "role": "code"
+    },
+    {
+      "key": "plan",
+      "title": "Query structure",
+      "x": 16,
+      "y": 536,
+      "width": 372,
+      "height": 138,
+      "role": "code"
+    },
+    {
+      "key": "rows",
+      "title": "Matching records",
+      "x": 402,
+      "y": 16,
+      "width": 372,
+      "height": 352,
+      "role": "result"
+    }
+  ],
+  "bench": [
+    {
+      "key": "baseline",
+      "title": "Baseline",
+      "x": 16,
+      "y": 16,
+      "width": 368,
+      "height": 138,
+      "role": "code",
+      "language": "js"
+    },
+    {
+      "key": "candidate",
+      "title": "Candidate",
+      "x": 16,
+      "y": 166,
+      "width": 368,
+      "height": 162,
+      "role": "code",
+      "language": "js"
+    },
+    {
+      "key": "fixture",
+      "title": "Sample generator",
+      "x": 16,
+      "y": 340,
+      "width": 368,
+      "height": 140,
+      "role": "model",
+      "language": "js"
+    },
+    {
+      "key": "graph",
+      "title": "Execution time",
+      "x": 400,
+      "y": 16,
+      "width": 372,
+      "height": 256,
+      "role": "result"
+    },
+    {
+      "key": "times",
+      "title": "Measured runs",
+      "x": 400,
+      "y": 284,
+      "width": 372,
+      "height": 154,
+      "role": "result"
+    }
+  ]
+}

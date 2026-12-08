@@ -1,0 +1,20 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Lith WebKit laboratory</title>
+<style>:root{color-scheme:dark;font:15px -apple-system,BlinkMacSystemFont,sans-serif;background:var(--surface,#151c21);color:var(--text,#dce5e7)}body{margin:0;padding:28px}h1{font-size:28px;letter-spacing:-.8px}small{color:var(--accent,#83bdb3)}p{color:var(--muted,#9eadb5);line-height:1.6}label{display:block;margin:20px 0 8px}input,textarea,select,button{font:inherit;background:var(--canvas,#222e35);color:var(--text,#ecf2f3);border:1px solid var(--border,#42545b);border-radius:7px;padding:10px;box-sizing:border-box}input,textarea{width:100%}button{cursor:pointer;margin:12px 6px 0 0;background:var(--sidebar,#284e4a)}#result{white-space:pre-wrap;font:12px ui-monospace,monospace;padding:14px;border:1px solid var(--border,#34464c)}section{margin-top:24px;padding-top:12px;border-top:1px solid var(--border,#34464c)}</style>
+<small>LITH / NATIVE WEBKIT</small><h1>A real web pane.</h1><p>This page stays live while you move and zoom the canvas. Try selection, typing, scrolling, native menus, and resizing.</p>
+<label for="name">Text input · test caret and IME positioning</label><input id="name" placeholder="Type here, including Japanese or emoji"><label for="notes">Multiline editor</label><textarea id="notes" rows="4">Select this text. Copy, paste, undo, and resize the pane.</textarea>
+<label>Native select</label><select id="select"><option>Choose a fruit</option><option>Apple</option><option>Orange</option></select>
+<label>File picker</label><input type="file" id="file">
+<section><button id="check">Check this view</button><button id="counter">Count: 0</button><button onclick="window.open('https://example.com')">Popup</button><button onclick="alert('Native JavaScript alert')">Alert</button><p id="result">Ready to test.</p></section>
+<section><h2>Scroll and scale</h2><p>Canvas scale must not change this page's layout width. Pane resize should.</p><div style="height:400px;background:linear-gradient(#234440,#151c21);border-radius:12px;padding:20px">Scroll inside this pane.</div></section>
+<script>
+window.lithReceiveTheme = theme => {
+ const root=document.documentElement;
+ root.style.colorScheme=theme.appearance;
+ for(const [key,value] of Object.entries(theme.colors)) root.style.setProperty('--'+key,value);
+ root.style.fontSize=theme.fontSize+'px';
+};
+
+let count=0;document.querySelector('#counter').onclick=()=>{document.querySelector('#counter').textContent=`Count: ${++count}`};
+function report(){let data={kind:'probe',width:innerWidth,height:innerHeight,dpr:devicePixelRatio,name:document.querySelector('#name').value,count,bridge:!!window.webkit?.messageHandlers?.lith};document.querySelector('#result').textContent=JSON.stringify(data,null,2);window.webkit?.messageHandlers?.lith?.postMessage(data);return data}
+document.querySelector('#check').onclick=report;report();
+</script></html>

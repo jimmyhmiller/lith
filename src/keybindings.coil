@@ -1,0 +1,25 @@
+(module lith.keybindings)
+(import "lith.native" :use *)
+(import "lith.storage" :as store)
+(import "lith.runtime" :as runtime)
+(import "lith.paths" :as paths)
+(import "lith.util" :as u)
+(import "coil.primitive" :as p)
+
+(defn bindings [] (-> (ptr (ptr i8))) (p/alloc-static (ptr i8)))
+(defn reload! [] (-> bool)
+  (let [dest (runtime/join (paths/root) c"keybindings.json")]
+    (when (not (runtime/exists? dest))
+      (runtime/copy! (runtime/resource c"config/keybindings.json") dest) (do))
+    (let [config (u/parse (runtime/read-text dest))]
+      (if (store/kind? config c"NSDictionary")
+        (do (release (load (bindings))) (set! (bindings) (u/retain config)) true)
+        false))))
+
+(defn chord [(key (ptr i8)) (flags u64)] (-> (ptr i8))
+  (let [result (msg (ptr i8) (class c"NSMutableString") (sel c"string") [])]
+    (when (!= (& flags 1048576) 0) (msg i64 result (sel c"appendString:") [(ptr i8)] (ns c"cmd+")) (do))
+    (when (!= (& flags 262144) 0) (msg i64 result (sel c"appendString:") [(ptr i8)] (ns c"ctrl+")) (do))
+    (when (!= (& flags 524288) 0) (msg i64 result (sel c"appendString:") [(ptr i8)] (ns c"alt+")) (do))
+    (when (!= (& flags 131072) 0) (msg i64 result (sel c"appendString:") [(ptr i8)] (ns c"shift+")) (do))
+    (u/append result (msg (ptr i8) key (sel c"lowercaseString") []))))

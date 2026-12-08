@@ -1,0 +1,115 @@
+(module lith.storage)
+(import "lith.native" :use *)
+(import "lith.paths" :as paths)
+(import "lith.runtime" :as runtime)
+(import "coil.primitive" :as p)
+(import "lith.session.transport" :as transport)
+
+(defn dictionary [] (-> (ptr i8))
+  (msg (ptr i8) (class c"NSMutableDictionary") (sel c"dictionary") []))
+
+(defn array [] (-> (ptr i8))
+  (msg (ptr i8) (class c"NSMutableArray") (sel c"array") []))
+
+(defn put! [(dict (ptr i8)) (key (ptr i8)) (value (ptr i8))] (-> i64)
+  (msg i64 dict (sel c"setObject:forKey:") [(ptr i8) (ptr i8)] value (ns key)))
+
+(defn add! [(arr (ptr i8)) (value (ptr i8))] (-> i64)
+  (msg i64 arr (sel c"addObject:") [(ptr i8)] value))
+
+(defn number [(value f64)] (-> (ptr i8))
+  (msg (ptr i8) (class c"NSNumber") (sel c"numberWithDouble:") [f64] value))
+
+(defn flag [(value bool)] (-> (ptr i8))
+  (msg (ptr i8)
+       (class c"NSNumber")
+       (sel c"numberWithBool:")
+       [i8]
+       (p/cast i8 (if value 1 0))))
+
+(defn kind? [(value (ptr i8)) (name (ptr i8))] (-> bool)
+  (!= (msg i8 value (sel c"isKindOfClass:") [(ptr i8)] (class name))
+      (: 0 i8)))
+
+(defn get [(dict (ptr i8)) (key (ptr i8))] (-> (ptr i8))
+  (if (kind? dict c"NSDictionary")
+      (msg (ptr i8) dict (sel c"objectForKey:") [(ptr i8)] (ns key))
+      (nil)))
+
+(defn numeric? [(dict (ptr i8)) (key (ptr i8))] (-> bool)
+  (kind? (get dict key) c"NSNumber"))
+
+;;; Whether DICT's KEY is true. Absent is false.
+(defn flag? [(dict (ptr i8)) (key (ptr i8))] (-> bool)
+  (let [v (get dict key)]
+    (and (kind? v c"NSNumber") (!= (msg i8 v (sel c"boolValue") []) (: 0 i8)))))
+
+(defn value [(dict (ptr i8)) (key (ptr i8))] (-> f64)
+  (let [v (get dict key)]
+    (if (kind? v c"NSNumber") (msg f64 v (sel c"doubleValue") []) 0.0)))
+
+(defn count [(arr (ptr i8))] (-> i64)
+  (if (kind? arr c"NSArray") (msg i64 arr (sel c"count") []) 0))
+
+(defn at [(arr (ptr i8)) (index i64)] (-> (ptr i8))
+  (if (and (>= index 0) (< index (count arr)))
+      (msg (ptr i8) arr (sel c"objectAtIndex:") [i64] index)
+      (nil)))
+
+(defn path [] (-> (ptr i8))
+  (runtime/join (paths/root) c"layout.json"))
+
+(defn log-save-failure! [(step (ptr i8)) (failure (ptr i8))] (-> i64)
+  (transport/log! c"layout-save-failed step=%s reason=%s"
+                  (p/cast i64 step)
+                  (p/cast i64
+                          (if (= (p/cast i64 failure) 0)
+                              c"(no error given)"
+                              (utf8 (msg (ptr i8)
+                                         failure
+                                         (sel c"description")
+                                         []))))
+                  0
+                  0))
+
+(defn write! [(snapshot (ptr i8))] (-> bool)
+  (let [(mut failure) (nil)
+        manager
+          (msg (ptr i8) (class c"NSFileManager") (sel c"defaultManager") [])
+        file (path)
+        data
+          (msg (ptr i8)
+               (class c"NSJSONSerialization")
+               (sel c"dataWithJSONObject:options:error:")
+               [(ptr i8) u64 (ptr i8)]
+               snapshot
+               1
+               (mut failure))]
+    (do
+      (msg i8
+           manager
+           (sel c"createDirectoryAtPath:withIntermediateDirectories:attributes:error:")
+           [(ptr i8) i8 (ptr i8) (ptr i8)]
+           (msg (ptr i8) file (sel c"stringByDeletingLastPathComponent") [])
+           (: 1 i8)
+           (nil)
+           (nil))
+      (if (= (p/cast i64 data) 0)
+          (do (log-save-failure! c"serialize" (load failure)) false)
+          (let [old (msg (ptr i8) (class c"NSData") (sel c"dataWithContentsOfFile:") [(ptr i8)] file)
+                backup (runtime/join (paths/root) c"layout.previous.json")
+                backed-up (if (= (p/cast i64 old) 0) true
+                    (!= (msg i8 old (sel c"writeToFile:options:error:") [(ptr i8) u64 (ptr i8)] backup 1 (nil)) (: 0 i8)))
+                saved
+                  (msg i8
+                       data
+                       (sel c"writeToFile:options:error:")
+                       [(ptr i8) u64 (ptr i8)]
+                       file
+                       (: 1 u64)
+                       (mut failure))]
+            (when (not backed-up) (log-save-failure! c"backup" (nil)) 0)
+            (when (= saved (: 0 i8))
+              (log-save-failure! c"write" (load failure))
+              0)
+            (!= saved (: 0 i8)))))))

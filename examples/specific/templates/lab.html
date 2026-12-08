@@ -1,0 +1,31 @@
+{% extends 'base.html' %}
+{% block content %}
+<div id="app">
+  <h1>{{ title }}</h1>
+  {% if mode == 'routes' %}
+    {% for route in routes %}
+    <details{% if loop.first %} open{% endif %}>
+      <summary>GET {{ route.path }}</summary>
+      {% for entry in route.layers %}
+      <h2>{{ entry.layer }} · {{ entry.file }}</h2>
+      <pre>{{ entry.source }}</pre>
+      {% endfor %}
+    </details>
+    {% endfor %}
+  {% elif mode == 'query' %}
+    <pre>{{ sql }}</pre>
+    <p>Parameter: Igneous</p>
+    <table>
+      <thead><tr><th>Name</th><th>Quantity</th></tr></thead>
+      <tbody>{% for name, quantity in rows %}<tr><td>{{ name }}</td><td>{{ quantity }}</td></tr>{% endfor %}</tbody>
+    </table>
+  {% else %}
+    <p>Python comparison on 4,096 integers</p>
+    <table>
+      <thead><tr><th>Version</th><th>Median time per call</th><th>Result</th></tr></thead>
+      <tbody>{% for name, time, result in rows %}<tr><td>{{ name }}</td><td>{{ '%.2f'|format(time) }} µs</td><td>{{ result }}</td></tr>{% endfor %}</tbody>
+    </table>
+  {% endif %}
+</div>
+<script type="module" src="/static/lab.js"></script>
+{% endblock %}

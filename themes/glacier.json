@@ -1,0 +1,67 @@
+{
+  "id": "Glacier",
+  "appearance": "light",
+  "fontSize": 13,
+  "colors": {
+    "canvas": "#E4EDF5",
+    "sidebar": "#D9E6F1",
+    "surface": "#F7FBFE",
+    "text": "#0F2740",
+    "muted": "#5D7891",
+    "accent": "#0A84C8",
+    "border": "#B9CCDD",
+    "toolbar": "#D9E6F1",
+    "paneHeader": "#EAF2F9",
+    "paneHeaderActive": "#D2E4F3",
+    "selection": "#0A84C82E",
+    "groupOutline": "#0A84C8",
+    "groupFill": "#0A84C80F",
+    "canvasShadow": "#5D7891",
+    "terminalBackground": "#F4F9FD",
+    "terminalForeground": "#0F2740",
+    "terminalCursor": "#0A84C8",
+    "terminalSelection": "#CDE3F3"
+  },
+  "terminalPalette": [
+    "#0F2740",
+    "#C8384A",
+    "#2F8A5B",
+    "#B07A12",
+    "#0A6FB8",
+    "#7C4FB8",
+    "#0F8A9E",
+    "#DCE8F2",
+    "#5D7891",
+    "#E0566A",
+    "#43A874",
+    "#CC951F",
+    "#2E8FD6",
+    "#9670D1",
+    "#26A6BA",
+    "#F7FBFE"
+  ],
+  "metrics": {
+    "paneCornerRadius": 14,
+    "paneBorderWidth": 1,
+    "paneHeaderHeight": 34,
+    "sidebarWidth": 210,
+    "sidebarRowHeight": 28,
+    "sidebarSelectionRadius": 8,
+    "groupOutlineRadius": 20,
+    "groupBadgeRadius": 8
+  },
+  "fonts": {
+    "ui": {
+      "family": "Helvetica Neue",
+      "size": 13
+    },
+    "terminal": {
+      "family": "Menlo"
+    }
+  },
+  "terminal": {
+    "cursorStyle": "bar",
+    "paddingX": 16,
+    "paddingY": 12
+  }
+}

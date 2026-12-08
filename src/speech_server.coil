@@ -1,0 +1,725 @@
+(module lith.speech-server)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "coil.os" :as os)
+(import "lith.speech-engine" :as engine)
+
+;;; Phonon, the speech model dictation decodes with, as a server on this Mac: finding it,
+;;; starting it, asking it, and installing it on first use. Nothing spoken leaves the
+;;; machine. Everything here blocks, so none of it runs on the main thread.
+
+(extern malloc :cc (cc/C) [u64] (-> (ptr i8)))
+(extern realloc :cc (cc/C) [(ptr i8) u64] (-> (ptr i8)))
+(extern strlen :cc (cc/C) [(ptr i8)] (-> u64))
+(extern strtol :cc (cc/C) [(ptr i8) (ptr (ptr i8)) i32] (-> i64))
+(extern snprintf :cc (cc/C) [(ptr i8) u64 (ptr i8) ...] (-> i32))
+(extern getenv :cc (cc/C) [(ptr i8)] (-> (ptr i8)))
+(extern open :cc (cc/C) [(ptr i8) i32 ...] (-> i32))
+(extern close :cc (cc/C) [i32] (-> i32))
+(extern read :cc (cc/C) [i32 (ptr i8) u64] (-> i64))
+(extern write :cc (cc/C) [i32 (ptr i8) u64] (-> i64))
+(extern rename :cc (cc/C) [(ptr i8) (ptr i8)] (-> i32))
+(extern access :cc (cc/C) [(ptr i8) i32] (-> i32))
+(extern flock :cc (cc/C) [i32 i32] (-> i32))
+(extern kill :cc (cc/C) [i32 i32] (-> i32))
+(extern usleep :cc (cc/C) [u32] (-> i32))
+(extern socket :cc (cc/C) [i32 i32 i32] (-> i32))
+(extern connect :cc (cc/C) [i32 (ptr i8) u32] (-> i32))
+(extern bind :cc (cc/C) [i32 (ptr i8) u32] (-> i32))
+(extern getsockname :cc (cc/C) [i32 (ptr i8) (ptr u32)] (-> i32))
+(extern setsockopt :cc (cc/C) [i32 i32 i32 (ptr i8) u32] (-> i32))
+(extern send :cc (cc/C) [i32 (ptr i8) u64 i32] (-> i64))
+(extern recv :cc (cc/C) [i32 (ptr i8) u64 i32] (-> i64))
+(extern posix_spawn
+        :cc
+        (cc/C)
+        [(ptr i32)
+         (ptr i8)
+         (ptr (ptr i8))
+         (ptr (ptr i8))
+         (ptr (ptr i8))
+         (ptr (ptr i8))]
+        (-> i32))
+(extern posix_spawnattr_init :cc (cc/C) [(ptr (ptr i8))] (-> i32))
+(extern posix_spawnattr_destroy :cc (cc/C) [(ptr (ptr i8))] (-> i32))
+(extern posix_spawnattr_setflags :cc (cc/C) [(ptr (ptr i8)) i16] (-> i32))
+(extern posix_spawnattr_setpgroup :cc (cc/C) [(ptr (ptr i8)) i32] (-> i32))
+(extern posix_spawn_file_actions_init :cc (cc/C) [(ptr (ptr i8))] (-> i32))
+(extern posix_spawn_file_actions_destroy :cc (cc/C) [(ptr (ptr i8))] (-> i32))
+(extern posix_spawn_file_actions_addopen
+        :cc
+        (cc/C)
+        [(ptr (ptr i8)) i32 (ptr i8) i32 u16]
+        (-> i32))
+(extern posix_spawn_file_actions_addinherit_np
+        :cc
+        (cc/C)
+        [(ptr (ptr i8)) i32]
+        (-> i32))
+(extern _NSGetEnviron :cc (cc/C) [] (-> (ptr (ptr (ptr i8)))))
+(extern waitpid :cc (cc/C) [i32 (ptr i32) i32] (-> i32))
+(extern mkdir :cc (cc/C) [(ptr i8) u16] (-> i32))
+(extern lseek :cc (cc/C) [i32 i64 i32] (-> i64))
+(extern strncmp :cc (cc/C) [(ptr i8) (ptr i8) u64] (-> i32))
+(extern sinf :cc (cc/C) [f32] (-> f32))
+(extern free :cc (cc/C) [(ptr i8)] (-> void))
+
+(const AF-INET 2)
+
+(const SOCK-STREAM 1)
+
+(const SOL-SOCKET 65535)
+
+(const SO-RCVTIMEO 4102)
+
+(const SO-SNDTIMEO 4101)
+
+(const SO-NOSIGPIPE 4130)
+
+(const O-RDONLY 0)
+
+(const O-WRONLY-CREAT-TRUNC 1537)
+
+(const O-RDWR-CREAT 514)
+
+(const LOCK-EX 2)
+
+(const LOCK-UN 8)
+
+(const POSIX-SPAWN-SETPGROUP 2)
+
+(const POSIX-SPAWN-CLOEXEC-DEFAULT 16384)
+
+;;; Why the last thing failed. Written by the thread that then reports the failure.
+(defn error-cell [] (-> (ptr (array i8 300)))
+  (p/alloc-static (array i8 300)))
+
+(defn last-error [] (-> (ptr i8))
+  (p/cast (ptr i8) (error-cell)))
+
+(defn set-error! [(text (ptr i8))] (-> i64)
+  (snprintf (last-error) (: 300 u64) c"%s" text)
+  0)
+
+;;; One server per person outlives the app, because loading the model is the slow part and
+;;; it takes most of a gigabyte. Jim has the same arrangement with the same model, so Lith
+;;; uses Jim's server, or Jim's copy of Phonon, rather than keep a second of either.
+(const OWN c".lith")
+(const JIM c".jim-coil")
+
+(defn home-file [(out (ptr i8)) (folder (ptr i8)) (name (ptr i8))] (-> i64)
+  (snprintf out (: 1100 u64) c"%s/%s/%s" (getenv c"HOME") folder name)
+  0)
+
+(defn own-file [(out (ptr i8)) (name (ptr i8))] (-> i64)
+  (home-file out OWN name))
+
+(defn loopback-address [(out (ptr i8)) (port i32)] (-> i64)
+  (set! (index out 0) (: 16 i8))
+  (set! (index out 1) (p/cast i8 AF-INET))
+  (set! (index out 2) (p/cast i8 (>> port (: 8 i32))))
+  (set! (index out 3) (p/cast i8 (& port (: 255 i32))))
+  (set! (index out 4) (: 127 i8))
+  (set! (index out 5) (: 0 i8))
+  (set! (index out 6) (: 0 i8))
+  (set! (index out 7) (: 1 i8))
+  0)
+
+;;; A connected socket to PORT with SECONDS to send and receive in, or -1.
+(defn connect-port [(port i32) (seconds i64)] (-> i32)
+  (let [fd (socket AF-INET SOCK-STREAM (: 0 i32))
+        (mut address) (zeroed (array i8 16))
+        (mut timeout) (zeroed (array i64 2))
+        (mut yes) (: 1 i32)]
+    (if (< fd (: 0 i32))
+        (: -1 i32)
+        (do
+          (set! (index (p/cast (ptr i64) (mut timeout)) 0) seconds)
+          (setsockopt fd
+                      SOL-SOCKET
+                      SO-RCVTIMEO
+                      (p/cast (ptr i8) (mut timeout))
+                      (: 16 u32))
+          (setsockopt fd
+                      SOL-SOCKET
+                      SO-SNDTIMEO
+                      (p/cast (ptr i8) (mut timeout))
+                      (: 16 u32))
+          (setsockopt fd
+                      SOL-SOCKET
+                      SO-NOSIGPIPE
+                      (p/cast (ptr i8) (mut yes))
+                      (: 4 u32))
+          (loopback-address (p/cast (ptr i8) (mut address)) port)
+          (if (< (connect fd (p/cast (ptr i8) (mut address)) (: 16 u32))
+                 (: 0 i32))
+              (do (close fd) (: -1 i32))
+              fd)))))
+
+(defn port-answers? [(port i32)] (-> bool)
+  (let [fd (connect-port port 2)]
+    (if (< fd (: 0 i32)) false (do (close fd) true))))
+
+;;; The port of the server recorded in FOLDER if it's alive and answering, otherwise -1.
+(defn recorded-port [(folder (ptr i8))] (-> i32)
+  (let [(mut path) (zeroed (array i8 1100))
+        (mut text) (zeroed (array i8 256))
+        out (p/cast (ptr i8) (mut path))
+        bytes (p/cast (ptr i8) (mut text))]
+    (home-file out folder c"phonon-server")
+    (let [fd (open out (p/cast i32 O-RDONLY))]
+      (if (< fd (: 0 i32))
+          (: -1 i32)
+          (let [n (read fd bytes (: 255 u64))
+                (mut rest) (zeroed (ptr i8))]
+            (close fd)
+            (if (<= n 0)
+                (: -1 i32)
+                (let [pid (strtol bytes (mut rest) (: 10 i32))
+                      port
+                        (strtol (load rest)
+                                (p/cast (ptr (ptr i8)) 0)
+                                (: 10 i32))]
+                  (if (and (> pid 0)
+                           (> port 0)
+                           (= (kill (p/cast i32 pid) (: 0 i32)) (: 0 i32))
+                           (port-answers? (p/cast i32 port)))
+                      (p/cast i32 port)
+                      (: -1 i32)))))))))
+
+(defn free-port [] (-> i32)
+  (let [fd (socket AF-INET SOCK-STREAM (: 0 i32))
+        (mut address) (zeroed (array i8 16))
+        (mut length) (: 16 u32)
+        bytes (p/cast (ptr i8) (mut address))]
+    (loopback-address bytes (: 0 i32))
+    (if (or (< fd (: 0 i32))
+            (< (bind fd bytes (: 16 u32)) (: 0 i32))
+            (< (getsockname fd bytes (mut length)) (: 0 i32)))
+        (do (when (>= fd (: 0 i32)) (close fd) 0) (: -1 i32))
+        (let [port
+                (| (<< (p/cast i32 (engine/byte-at bytes 2)) (: 8 i32))
+                   (p/cast i32 (engine/byte-at bytes 3)))]
+          (close fd)
+          port))))
+
+;;; Start `phonon serve` in its own process group, logging to its own file, with the
+;;; environment plus two settings: Phonon on the CPU, and the model never downloaded again.
+(defn spawn-server [(bin (ptr i8)) (port i32)] (-> i32)
+  (let [(mut port-text) (zeroed (array i8 16))
+        (mut log) (zeroed (array i8 1100))
+        (mut attr) (zeroed (ptr i8))
+        (mut actions) (zeroed (ptr i8))
+        (mut pid) (zeroed i32)
+        (mut args) (zeroed (array (ptr i8) 7))
+        environment (load (_NSGetEnviron))
+        (mut count) 0]
+    (snprintf (p/cast (ptr i8) (mut port-text)) (: 16 u64) c"%d" port)
+    (own-file (p/cast (ptr i8) (mut log)) c"phonon-server.log")
+    (let [argv (p/cast (ptr (ptr i8)) (mut args))]
+      (set! (index argv 0) bin)
+      (set! (index argv 1) c"serve")
+      (set! (index argv 2) c"--host")
+      (set! (index argv 3) c"127.0.0.1")
+      (set! (index argv 4) c"--port")
+      (set! (index argv 5) (p/cast (ptr i8) (mut port-text)))
+      (set! (index argv 6) (p/cast (ptr i8) 0))
+      (loop (if (= (p/cast i64 (load (index environment (load count)))) 0)
+                (break)
+                (set! count (+ (load count) 1))))
+      (let [env
+              (p/cast (ptr (ptr i8))
+                      (malloc (p/cast u64 (* (+ (load count) 3) 8))))]
+        (for [i 0 (load count)]
+          (set! (index env i) (load (index environment i))))
+        (set! (index env (load count)) c"FERMION_DEVICE=cpu")
+        (set! (index env (+ (load count) 1)) c"HF_HUB_OFFLINE=1")
+        (set! (index env (+ (load count) 2)) (p/cast (ptr i8) 0))
+        (posix_spawnattr_init (mut attr))
+        (posix_spawnattr_setflags (mut attr)
+                                  (p/cast i16
+                                          (| POSIX-SPAWN-SETPGROUP
+                                             POSIX-SPAWN-CLOEXEC-DEFAULT)))
+        (posix_spawnattr_setpgroup (mut attr) (: 0 i32))
+        (posix_spawn_file_actions_init (mut actions))
+        (posix_spawn_file_actions_addopen (mut actions)
+                                          (: 0 i32)
+                                          c"/dev/null"
+                                          (p/cast i32 O-RDONLY)
+                                          (: 0 u16))
+        (for [fd 1 3]
+          (posix_spawn_file_actions_addopen (mut actions)
+                                            (p/cast i32 fd)
+                                            (p/cast (ptr i8) (mut log))
+                                            (p/cast i32 O-WRONLY-CREAT-TRUNC)
+                                            (: 420 u16)))
+        (let [failed
+                (posix_spawn (mut pid)
+                             bin
+                             (mut actions)
+                             (mut attr)
+                             argv
+                             env)]
+          (posix_spawn_file_actions_destroy (mut actions))
+          (posix_spawnattr_destroy (mut attr))
+          (free (p/cast (ptr i8) env))
+          (if (!= failed (: 0 i32)) (: -1 i32) (load pid)))))))
+
+(defn write-record [(pid i32) (port i32) (bin (ptr i8))] (-> i64)
+  (let [(mut path) (zeroed (array i8 1100))
+        (mut temporary) (zeroed (array i8 1100))
+        (mut text) (zeroed (array i8 1300))
+        out (p/cast (ptr i8) (mut path))
+        tmp (p/cast (ptr i8) (mut temporary))
+        line (p/cast (ptr i8) (mut text))]
+    (own-file out c"phonon-server")
+    (own-file tmp c"phonon-server.tmp")
+    (let [n
+            (snprintf line
+                      (: 1300 u64)
+                      c"%d\n%d\nphonon-2 cpu %s 0\n"
+                      pid
+                      port
+                      bin)
+          fd (open tmp (p/cast i32 O-WRONLY-CREAT-TRUNC) (: 420 i32))]
+      (when (>= fd (: 0 i32))
+        (write fd line (p/cast u64 n))
+        (close fd)
+        (rename tmp out)
+        0)
+      0)))
+
+;;; The port of a server already running, or -1.
+(defn running-port [] (-> i32)
+  (let [own (recorded-port OWN)]
+    (if (>= own (: 0 i32)) own (recorded-port JIM))))
+
+;;; The folder with a finished install of Phonon in it, or nil.
+(defn installed-in [] (-> (ptr i8))
+  (let [(mut home) (zeroed (array i8 1100))
+        path (p/cast (ptr i8) (mut home))]
+    (home-file path OWN c"phonon")
+    (if (installed-at? path)
+        OWN
+        (do
+          (home-file path JIM c"phonon")
+          (if (installed-at? path) JIM (p/cast (ptr i8) 0))))))
+
+(defn installed? [] (-> bool)
+  (!= (p/cast i64 (installed-in)) 0))
+
+;;; Start a server and wait until it answers. Its port, or -1.
+(defn start-server! [(bin (ptr i8))] (-> i32)
+  (let [port (free-port)
+        pid (if (< port (: 0 i32)) (: -1 i32) (spawn-server bin port))
+        (mut waited) 0
+        (mut status) (zeroed i32)
+        (mut alive) (>= pid (: 0 i32))]
+    ;; A cold load takes about 9 s. The first in an environment also compiles its runtime.
+    (while (and (load alive) (< (load waited) 480) (not (port-answers? port)))
+      (usleep (: 250000 u32))
+      (set! waited (+ (load waited) 1))
+      (set! alive (= (waitpid pid (mut status) (: 1 i32)) (: 0 i32))))
+    (if (and (load alive) (port-answers? port))
+        (do (write-record pid port bin) port)
+        (: -1 i32))))
+
+;;; The port of a running server, starting one if need be. A lock keeps two Liths from each
+;;; starting one. -1 with the reason set.
+(defn ensure-server [] (-> i32)
+  (let [running (running-port)
+        folder (installed-in)]
+    (cond (>= running (: 0 i32)) running
+          (= (p/cast i64 folder) 0)
+            (do (set-error! c"Speech isn't installed. Start dictation again to install it.") (: -1 i32))
+          :else
+            (let [(mut lock-path) (zeroed (array i8 1100))
+                  (mut bin) (zeroed (array i8 1100))]
+              (own-file (p/cast (ptr i8) (mut lock-path)) c"phonon-server.lock")
+              (home-file (p/cast (ptr i8) (mut bin)) folder c"phonon/venv/bin/phonon")
+              (make-own-folder!)
+              (let [lock (open (p/cast (ptr i8) (mut lock-path)) (p/cast i32 O-RDWR-CREAT) (: 420 i32))]
+                (when (>= lock (: 0 i32)) (flock lock LOCK-EX))
+                (let [found (running-port)
+                      port (if (>= found (: 0 i32)) found (start-server! (p/cast (ptr i8) (mut bin))))]
+                  (when (>= lock (: 0 i32)) (close lock))
+                  (when (< port (: 0 i32))
+                    (set-error! c"Speech wouldn't start. See ~/.lith/phonon-server.log."))
+                  port))))))
+
+(defn send-all [(fd i32) (bytes (ptr i8)) (length i64)] (-> bool)
+  (let [(mut at) 0]
+    (block
+      :done
+        (do
+          (loop (if (>= (load at) length)
+                    (break)
+                    (let [n
+                            (send fd
+                                  (index bytes (load at))
+                                  (p/cast u64 (- length (load at)))
+                                  (: 0 i32))]
+                      (if (<= n 0)
+                          (return-from :done false)
+                          (set! at (+ (load at) n))))))
+          true))))
+
+;;; POST COUNT samples to PORT, giving it SECONDS. The trimmed transcript in a new
+;;; allocation, or nil.
+(defn post-audio [(port i32) (samples (ptr f32)) (count i64) (seconds i64)]
+  (-> (ptr i8))
+  (let [wav (engine/encode-wav samples count)
+        wav-size (+ engine/WAV-HEADER (* 2 count))
+        head
+          c"------lithdictation7f3a1c\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        tail
+          c"\r\n------lithdictation7f3a1c\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nphonon-2\r\n------lithdictation7f3a1c\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\ntext\r\n------lithdictation7f3a1c--\r\n"
+        head-size (p/cast i64 (strlen head))
+        tail-size (p/cast i64 (strlen tail))
+        (mut request) (zeroed (array i8 420))
+        request-bytes (p/cast (ptr i8) (mut request))
+        request-size
+          (p/cast i64
+                  (snprintf request-bytes
+                            (: 420 u64)
+                            c"POST /v1/audio/transcriptions HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: multipart/form-data; boundary=----lithdictation7f3a1c\r\nContent-Length: %lld\r\n\r\n"
+                            (+ head-size wav-size tail-size)))
+        fd (connect-port port seconds)
+        result
+          (if (< fd (: 0 i32))
+              (p/cast (ptr i8) 0)
+              (if (not (and (send-all fd request-bytes request-size)
+                            (send-all fd head head-size)
+                            (send-all fd wav wav-size)
+                            (send-all fd tail tail-size)))
+                  (p/cast (ptr i8) 0)
+                  (let [(mut capacity) 65536
+                        (mut length) 0
+                        (mut reply) (malloc (: 65536 u64))]
+                    (loop (when (>= (+ (load length) 1) (load capacity))
+                            (set! capacity (* 2 (load capacity)))
+                            (set! reply
+                                  (realloc (load reply)
+                                           (p/cast u64 (load capacity))))
+                            0)
+                      (let [n
+                              (recv fd
+                                    (index (load reply) (load length))
+                                    (p/cast u64
+                                            (- (- (load capacity) (load length))
+                                               1))
+                                    (: 0 i32))]
+                        (if (<= n 0)
+                            (break)
+                            (set! length (+ (load length) n)))))
+                    (set! (index (load reply) (load length)) (: 0 i8))
+                    (let [(mut body-length) 0
+                          body
+                            (engine/http-body (load reply)
+                                       (load length)
+                                       (mut body-length))
+                          text
+                            (if (= (p/cast i64 body) 0)
+                                (p/cast (ptr i8) 0)
+                                (do
+                                  (set! (index body (load body-length))
+                                        (: 0 i8))
+                                  (engine/flatten-text body)))]
+                      (free (load reply))
+                      text))))]
+    (when (>= fd (: 0 i32)) (close fd) 0)
+    (free wav)
+    result))
+
+;;; A decode of a long phrase on a busy machine, or the first on a cold server, can take
+;;; a while. This only catches a wedged server.
+(const DECODE-SECONDS 60)
+
+;;; Decode on the shared server. A failed request means it died or wedged, so look again
+;;; and retry once, and a server dying mid-dictation costs one respawn, not the session.
+(defn decode! [(samples (ptr f32)) (count i64)] (-> (ptr i8))
+  (let [port (ensure-server)]
+    (if (< port (: 0 i32))
+        (p/cast (ptr i8) 0)
+        (let [first (post-audio port samples count DECODE-SECONDS)]
+          (if (!= (p/cast i64 first) 0)
+              first
+              (let [again (ensure-server)]
+                (if (< again (: 0 i32))
+                    (p/cast (ptr i8) 0)
+                    (let [second (post-audio again samples count DECODE-SECONDS)]
+                      (when (= (p/cast i64 second) 0)
+                        (set-error! c"The speech server didn't answer. Start dictation again to retry.")
+                        0)
+                      second))))))))
+
+(defn make-own-folder! [] (-> i64)
+  (let [(mut path) (zeroed (array i8 1100))]
+    (own-file (p/cast (ptr i8) (mut path)) c"")
+    (make-dirs! (p/cast (ptr i8) (mut path)))))
+
+;;; ---- installing Phonon -------------------------------------------------------------
+;;; On first use, in the background, under a lock, so two Liths that both want it install
+;;; it once.
+
+;;; The installer, compiled in so a release can run it. It uses only the person's own
+;;; uv: a pinned old uv fails on settings newer than itself.
+(defn install-script [] (-> (ptr i8))
+  c"set -euo pipefail
+
+PIN=\"fermion-research==0.2.11\"
+PYTHON_VERSION=\"3.12\"
+PHONON_HOME=\"${PHONON_HOME:-$HOME/.lith/phonon}\"
+VENV=\"$PHONON_HOME/venv\"
+MARKER=\"$PHONON_HOME/installed\"
+
+mkdir -p \"$PHONON_HOME\"
+rm -f \"$MARKER\"
+
+# An app started from the Dock doesn't have the shell's PATH, so ask the shell too.
+UV=\"$(command -v uv || \"${SHELL:-/bin/zsh}\" -lic 'command -v uv' </dev/null 2>/dev/null | tail -n 1 || true)\"
+if [ -z \"$UV\" ] || [ ! -x \"$UV\" ]; then
+    echo \"[install-phonon] no uv in $PATH or in ${SHELL:-/bin/zsh}'s PATH\"
+    echo \"uv isn't installed. Install it from https://docs.astral.sh/uv and try again.\"
+    exit 1
+fi
+echo \"[install-phonon] using $UV ($(\"$UV\" --version))\"
+
+echo \"[install-phonon] creating $VENV (Python $PYTHON_VERSION, uv-managed)\"
+rm -rf \"$VENV\"
+\"$UV\" venv --quiet --python-preference only-managed --python \"$PYTHON_VERSION\" \"$VENV\"
+echo \"[install-phonon] installing $PIN\"
+\"$UV\" pip install --quiet --python \"$VENV/bin/python\" \"$PIN\"
+
+echo \"[install-phonon] fetching and verifying the Phonon-2 model\"
+FERMION_DEVICE=cpu \"$VENV/bin/phonon\" transcribe --download-only /dev/null
+
+echo \"$PIN\" > \"$MARKER\"
+echo \"[install-phonon] done: $VENV/bin/phonon\"
+")
+
+(defn home-path [(out (ptr i8)) (home (ptr i8)) (name (ptr i8))] (-> i64)
+  (snprintf out (: 1100 u64) c"%s/%s" home name)
+  0)
+
+;;; Whether the install in HOME finished: the script writes the marker as its last step,
+;;; so an interrupted one doesn't count. Any finished install will do, whichever version:
+;;; two builds share it, and would otherwise reinstall over each other.
+(defn installed-at? [(home (ptr i8))] (-> bool)
+  (let [(mut marker) (zeroed (array i8 1100))
+        (mut bin) (zeroed (array i8 1100))
+        (mut first) (zeroed (array i8 8))]
+    (home-path (p/cast (ptr i8) (mut marker)) home c"installed")
+    (home-path (p/cast (ptr i8) (mut bin)) home c"venv/bin/phonon")
+    (let [fd (open (p/cast (ptr i8) (mut marker)) (p/cast i32 O-RDONLY))]
+      (if (< fd (: 0 i32))
+          false
+          (let [n (read fd (p/cast (ptr i8) (mut first)) (: 8 u64))]
+            (close fd)
+            (and (> n 0)
+                 (= (access (p/cast (ptr i8) (mut bin)) (: 1 i32)) (: 0 i32))))))))
+
+;;; Create PATH and the directories above it.
+(defn make-dirs! [(path (ptr i8))] (-> i64)
+  (let [n (p/cast i64 (strlen path))]
+    (for [i 1 (+ n 1)]
+      (when (or (= i n) (= (engine/byte-at path i) (: 47 u8)))
+        (let [c (load (index path i))]
+          (set! (index path i) (: 0 i8))
+          (mkdir path (: 493 u16))
+          (set! (index path i) c)
+          0))))
+  0)
+
+;;; The last line of the N bytes at TEXT with anything on it. Cuts TEXT there.
+(defn last-line [(text (ptr i8)) (n i64)] (-> (ptr i8))
+  (let [(mut end) n]
+    (loop (if (and (> (load end) 0) (engine/space? (engine/byte-at text (- (load end) 1))))
+              (set! end (- (load end) 1))
+              (break)))
+    (set! (index text (load end)) (: 0 i8))
+    (let [(mut start) (load end)]
+      (loop (if (and (> (load start) 0)
+                     (!= (engine/byte-at text (- (load start) 1)) (: 10 u8)))
+                (set! start (- (load start) 1))
+                (break)))
+      (index text (load start)))))
+
+;;; What the log says went wrong: its last line, which is what the script failed on.
+(defn report-install-failure! [(log-path (ptr i8))] (-> i64)
+  (let [(mut tail) (zeroed (array i8 2048))
+        (mut line) (zeroed (array i8 300))
+        fd (open log-path (p/cast i32 O-RDONLY))
+        size
+          (if (< fd (: 0 i32))
+              0
+              (do
+                (let [length (lseek fd 0 (: 2 i32))]
+                  (lseek fd
+                         (if (> length 2047) (- length 2047) 0)
+                         (: 0 i32)))
+                (let [n (read fd (p/cast (ptr i8) (mut tail)) (: 2047 u64))]
+                  (close fd)
+                  (if (< n 0) 0 n))))]
+    (snprintf (p/cast (ptr i8) (mut line))
+              (: 300 u64)
+              c"Couldn't install speech: %s (log: ~/.lith/phonon/install.log)"
+              (last-line (p/cast (ptr i8) (mut tail)) size))
+    (set-error! (p/cast (ptr i8) (mut line)))
+    0))
+
+;;; This environment with PATH widened and PHONON_HOME set, for an installer started from
+;;; the Dock, whose PATH lacks the `uv` a person installed. Free it with
+;;; free-install-environment!.
+(defn install-environment [(home (ptr i8))] (-> (ptr (ptr i8)))
+  (let [environment (load (_NSGetEnviron))
+        (mut count) 0]
+    (loop (if (= (p/cast i64 (load (index environment (load count)))) 0)
+              (break)
+              (set! count (+ (load count) 1))))
+    (let [env
+            (p/cast (ptr (ptr i8))
+                    (malloc (p/cast u64 (* (+ (load count) 3) 8))))
+          path-line (malloc (: 8192 u64))
+          home-line (malloc (: 1200 u64))
+          (mut at) 0
+          current (getenv c"PATH")
+          user (getenv c"HOME")]
+      (snprintf path-line
+                (: 8192 u64)
+                c"PATH=%s:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/opt/local/bin:%s/.local/bin:%s/.cargo/bin"
+                (if (= (p/cast i64 current) 0)
+                    c"/usr/bin:/bin:/usr/sbin:/sbin"
+                    current)
+                user
+                user)
+      (snprintf home-line (: 1200 u64) c"PHONON_HOME=%s" home)
+      (set! (index env 0) path-line)
+      (set! (index env 1) home-line)
+      (set! at 2)
+      (for [i 0 (load count)]
+        (let [entry (load (index environment i))]
+          (when (and (!= (strncmp entry c"PATH=" (: 5 u64)) (: 0 i32))
+                     (!= (strncmp entry c"PHONON_HOME=" (: 12 u64)) (: 0 i32)))
+            (set! (index env (load at)) entry)
+            (set! at (+ (load at) 1))
+            0)))
+      (set! (index env (load at)) (p/cast (ptr i8) 0))
+      env)))
+
+(defn free-install-environment! [(env (ptr (ptr i8)))] (-> i64)
+  (free (load (index env 0)))
+  (free (load (index env 1)))
+  (free (p/cast (ptr i8) env))
+  0)
+
+;;; Run SCRIPT to install into HOME, waiting for it. False with the reason set if that
+;;; didn't leave a finished install.
+;;;
+;;; Under an exclusive lock the script inherits, so the lock outlives this app: one that
+;;; quits mid-install leaves the script running, and the next waits for it instead of
+;;; deleting the virtualenv it is building.
+(defn run-installer [(script (ptr i8)) (home (ptr i8))] (-> bool)
+  (let [(mut lock-path) (zeroed (array i8 1100))
+        (mut log-path) (zeroed (array i8 1100))
+        lock-text (p/cast (ptr i8) (mut lock-path))
+        log-text (p/cast (ptr i8) (mut log-path))]
+    (make-dirs! home)
+    (home-path lock-text home c"install.lock")
+    (home-path log-text home c"install.log")
+    (let [lock (open lock-text (p/cast i32 O-RDWR-CREAT) (: 420 i32))]
+      (when (>= lock (: 0 i32)) (flock lock LOCK-EX) 0)
+      (let [result
+              (if (installed-at? home)
+                  ; Another app finished it while this one waited.
+                  true
+                  (let [(mut attr) (zeroed (ptr i8))
+                        (mut actions) (zeroed (ptr i8))
+                        (mut pid) (zeroed i32)
+                        (mut status) (zeroed i32)
+                        (mut args) (zeroed (array (ptr i8) 5))
+                        argv (p/cast (ptr (ptr i8)) (mut args))
+                        env (install-environment home)]
+                    (set! (index argv 0) c"/bin/bash")
+                    (set! (index argv 1) c"-c")
+                    (set! (index argv 2) script)
+                    (set! (index argv 3) c"install-phonon.sh")
+                    (set! (index argv 4) (p/cast (ptr i8) 0))
+                    (posix_spawnattr_init (mut attr))
+                    (posix_spawnattr_setflags (mut attr)
+                                              (p/cast i16
+                                                      (| POSIX-SPAWN-SETPGROUP
+                                                         POSIX-SPAWN-CLOEXEC-DEFAULT)))
+                    (posix_spawnattr_setpgroup (mut attr) (: 0 i32))
+                    (posix_spawn_file_actions_init (mut actions))
+                    (posix_spawn_file_actions_addopen (mut actions)
+                                                      (: 0 i32)
+                                                      c"/dev/null"
+                                                      (p/cast i32 O-RDONLY)
+                                                      (: 0 u16))
+                    (for [fd 1 3]
+                      (posix_spawn_file_actions_addopen (mut actions)
+                                                        (p/cast i32 fd)
+                                                        log-text
+                                                        (p/cast i32
+                                                                O-WRONLY-CREAT-TRUNC)
+                                                        (: 420 u16)))
+                    (when (>= lock (: 0 i32))
+                      (posix_spawn_file_actions_addinherit_np (mut actions)
+                                                              lock)
+                      0)
+                    (let [failed
+                            (posix_spawn (mut pid)
+                                         c"/bin/bash"
+                                         (mut actions)
+                                         (mut attr)
+                                         argv
+                                         env)]
+                      (posix_spawn_file_actions_destroy (mut actions))
+                      (posix_spawnattr_destroy (mut attr))
+                      (free-install-environment! env)
+                      (if (!= failed (: 0 i32))
+                          (do
+                            (set-error! c"Couldn't run the speech installer.")
+                            false)
+                          (let [waited
+                                  (waitpid (load pid) (mut status) (: 0 i32))]
+                            (cond (and (= waited (load pid))
+                                       (!= (load status) (: 0 i32)))
+                                    (do
+                                      (report-install-failure! log-text)
+                                      false)
+                                  (installed-at? home) true
+                                  :else
+                                    (do
+                                      (set-error! c"The Phonon installer finished without installing it. See ~/.lith/phonon/install.log.")
+                                      false)))))))]
+        (when (>= lock (: 0 i32)) (close lock) 0)
+        result))))
+
+;;; Get the shared server up and through its first decode, which compiles the CPU runtime
+;;; in a fresh environment, so that isn't paid on someone's first words.
+(defn warm-server! [] (-> bool)
+  (let [port (ensure-server)]
+    (if (< port (: 0 i32))
+        false
+        (let [count (/ engine/RATE 2)
+              quiet (p/cast (ptr f32) (malloc (p/cast u64 (* count 4))))]
+          (for [i 0 count]
+            (set! (index quiet i)
+                  (* (sinf (* (p/cast f32 i) (: 0.37 f32))) (: 0.001 f32))))
+          (let [text (post-audio port quiet count 180)
+                ok (!= (p/cast i64 text) 0)]
+            (free (p/cast (ptr i8) quiet))
+            (free text)
+            (when (not ok)
+              (set-error! c"Speech is installed, but its server didn't answer. See ~/.lith/phonon-server.log.")
+              0)
+            ok)))))
+
+;;; Install for real and warm the server. Blocks for minutes, so not on the main thread.
+(defn install-phonon! [] (-> bool)
+  (let [(mut home) (zeroed (array i8 1100))]
+    (own-file (p/cast (ptr i8) (mut home)) c"phonon")
+    (and (run-installer (install-script) (p/cast (ptr i8) (mut home)))
+         (warm-server!))))

@@ -1,0 +1,66 @@
+{
+  "id": "Sakura",
+  "appearance": "light",
+  "fontSize": 13,
+  "colors": {
+    "canvas": "#FBEFF2",
+    "sidebar": "#F7E1E7",
+    "surface": "#FFF9FA",
+    "text": "#4A2C35",
+    "muted": "#A07884",
+    "accent": "#E0457B",
+    "border": "#F0CBD5",
+    "toolbar": "#F7E1E7",
+    "paneHeader": "#F9E7EC",
+    "paneHeaderActive": "#F4D3DD",
+    "selection": "#E0457B26",
+    "groupOutline": "#E0457B",
+    "groupFill": "#E0457B10",
+    "canvasShadow": "#E0457B",
+    "terminalBackground": "#FFF7F9",
+    "terminalForeground": "#4A2C35",
+    "terminalCursor": "#E0457B",
+    "terminalSelection": "#F6D3DE"
+  },
+  "terminalPalette": [
+    "#4A2C35",
+    "#D6336C",
+    "#3F9A6E",
+    "#C08A1E",
+    "#4F7CC9",
+    "#B04FA0",
+    "#2F9AA6",
+    "#F7E1E7",
+    "#A07884",
+    "#E85A8A",
+    "#5CB88A",
+    "#D9A23A",
+    "#6F98E0",
+    "#C86FBA",
+    "#4FB5C0",
+    "#FFF9FA"
+  ],
+  "metrics": {
+    "paneCornerRadius": 22,
+    "paneBorderWidth": 1,
+    "paneHeaderHeight": 36,
+    "sidebarRowHeight": 30,
+    "sidebarSelectionRadius": 12,
+    "groupOutlineRadius": 30,
+    "groupBadgeRadius": 10
+  },
+  "fonts": {
+    "ui": {
+      "family": "Optima",
+      "size": 13
+    },
+    "terminal": {
+      "family": "Menlo"
+    }
+  },
+  "terminal": {
+    "cursorStyle": "bar",
+    "paddingX": 16,
+    "paddingY": 12
+  }
+}

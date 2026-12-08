@@ -1,0 +1,68 @@
+{
+  "id": "Broadsheet",
+  "appearance": "light",
+  "fontSize": 14,
+  "colors": {
+    "canvas": "#EFE9DC",
+    "sidebar": "#E6DECC",
+    "surface": "#FBF8F1",
+    "text": "#1C1A17",
+    "muted": "#6E675C",
+    "accent": "#B3261E",
+    "border": "#CBBFA6",
+    "toolbar": "#E6DECC",
+    "paneHeader": "#F1EBDD",
+    "paneHeaderActive": "#E5DAC3",
+    "selection": "#B3261E24",
+    "groupOutline": "#1C1A17",
+    "groupFill": "#1C1A1708",
+    "canvasShadow": "#5C4A2A",
+    "terminalBackground": "#FBF8F1",
+    "terminalForeground": "#1C1A17",
+    "terminalCursor": "#B3261E",
+    "terminalSelection": "#EADCC2"
+  },
+  "terminalPalette": [
+    "#1C1A17",
+    "#B3261E",
+    "#3B6E2A",
+    "#8A6A12",
+    "#1F4E8C",
+    "#7A2E6E",
+    "#1E6E6E",
+    "#E9E2D2",
+    "#6E675C",
+    "#D1453B",
+    "#4F8A3A",
+    "#A8841C",
+    "#2F68B0",
+    "#9A4A8C",
+    "#2C8A8A",
+    "#FBF8F1"
+  ],
+  "metrics": {
+    "paneCornerRadius": 2,
+    "paneBorderWidth": 1,
+    "paneHeaderHeight": 40,
+    "sidebarWidth": 250,
+    "sidebarRowHeight": 32,
+    "sidebarSelectionRadius": 2,
+    "groupOutlineRadius": 2,
+    "groupOutlineWidth": 1,
+    "groupBadgeRadius": 2
+  },
+  "fonts": {
+    "ui": {
+      "family": "Iowan Old Style",
+      "size": 14
+    },
+    "terminal": {
+      "family": "Courier New"
+    }
+  },
+  "terminal": {
+    "cursorStyle": "underline",
+    "paddingX": 18,
+    "paddingY": 14
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "id": "Native Light",
+  "appearance": "light",
+  "fontSize": 13,
+  "colors": {
+    "canvas": "#F5F5F7",
+    "sidebar": "#ECECEF",
+    "surface": "#FFFFFF",
+    "text": "#252527",
+    "muted": "#77777D",
+    "accent": "#3478F6",
+    "border": "#D8D8DC",
+    "terminalBackground": "#11171b",
+    "terminalForeground": "#dce5e7",
+    "terminalCursor": "#83bdb3",
+    "terminalSelection": "#34514f",
+    "toolbar": "#F1F1F3",
+    "paneHeader": "#FAFAFB",
+    "selection": "#D9E2F1"
+  },
+  "terminalPalette": [
+    "#1b2329",
+    "#e06c75",
+    "#98c379",
+    "#e5c07b",
+    "#61afef",
+    "#c678dd",
+    "#56b6c2",
+    "#dce5e7",
+    "#59646e",
+    "#f08a91",
+    "#b4d88c",
+    "#f0d396",
+    "#83c3f7",
+    "#dba0ec",
+    "#80ccd3",
+    "#ffffff"
+  ]
+}

@@ -1,0 +1,105 @@
+(module lith.service)
+(import "lith.native" :use *)
+(import "lith.util" :as u)
+(import "lith.runtime" :as runtime)
+(import "lith.session.transport" :as transport)
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+
+;;; The program that keeps a terminal, and what its shells read of Ghostty's.
+;;;
+;;; launchd starts it, so macOS holds it answerable for what it and its shells open, and not
+;;; whoever started Lith. In ~/Documents, where a build may be, macOS stops a program it
+;;; hasn't seen until the user has answered a question about it, even at opening its own
+;;; file: no terminal would open after a build that changed it. A bundled build uses the
+;;; bundle's, which shares the app's permissions. `coil run` uses a copy beside the sessions,
+;;; in a folder named for what is in it, so a build that doesn't change it isn't a new program.
+
+(extern CC_SHA256 :cc (cc/C) [(ptr i8) u32 (ptr i8)] (-> (ptr i8)))
+(extern snprintf :cc (cc/C) [(ptr i8) u64 (ptr i8) ...] (-> i32))
+(extern getpid :cc (cc/C) [] (-> i32))
+
+;;; Paths as C strings, for as long as the app runs.
+(defstruct Service [(executable (ptr i8)) (resources (ptr i8))])
+
+(defn current [] (-> (ptr Service)) (p/alloc-static Service))
+
+(defn keep [(path (ptr i8))] (-> (ptr i8)) (utf8 (u/retain path)))
+
+;;; The first half of FILE's SHA-256, as text. Nil if it can't be read.
+(defn name-of [(file (ptr i8))] (-> (ptr i8))
+  (let [data (msg (ptr i8) (class c"NSData") (sel c"dataWithContentsOfFile:") [(ptr i8)] file)
+        (mut digest) (zeroed (array i8 32))
+        (mut text) (zeroed (array i8 33))
+        out (p/cast (ptr i8) (mut digest))
+        hex (p/cast (ptr i8) (mut text))]
+    (if (= (p/cast i64 data) 0)
+        (nil)
+        (do
+          (CC_SHA256 (msg (ptr i8) data (sel c"bytes") []) (p/cast u32 (msg u64 data (sel c"length") [])) out)
+          (for [i 0 16]
+            (snprintf (index hex (* i 2)) (: 3 u64) c"%02x" (p/cast i32 (p/cast u8 (load (index out i))))))
+          (ns hex)))))
+
+(defn move! [(from (ptr i8)) (to (ptr i8))] (-> bool)
+  (!= (msg i8 (runtime/files) (sel c"moveItemAtPath:toPath:error:") [(ptr i8) (ptr i8) (ptr i8)] from to (nil)) (: 0 i8)))
+
+;;; Remove the copies under FOLDER that no terminal runs, apart from KEPT.
+(defn prune! [(folder (ptr i8)) (kept (ptr i8))] (-> void)
+  (let [names (msg (ptr i8) (runtime/files) (sel c"contentsOfDirectoryAtPath:error:") [(ptr i8) (ptr i8)] folder (nil))
+        n (if (= (p/cast i64 names) 0) 0 (msg i64 names (sel c"count") []))]
+    (for [i 0 n]
+      (let [name (msg (ptr i8) names (sel c"objectAtIndex:") [i64] i)
+            copy (runtime/join folder (utf8 name))]
+        (when (and (not (u/equal? name kept))
+                   (not (runtime/in-use? (runtime/join copy c"lith-session"))))
+          (runtime/remove! copy))))))
+
+;;; Copy EXECUTABLE and RESOURCES into FOLDER, unless they are there. The copy's folder, or nil.
+;;; It gets its name last, so that one by that name is whole.
+(defn install! [(executable (ptr i8)) (resources (ptr i8)) (folder (ptr i8))] (-> (ptr i8))
+  (let [name (name-of executable)]
+    (if (= (p/cast i64 name) 0)
+        (nil)
+        (let [copy (runtime/join folder (utf8 name))
+              (mut part-name) (zeroed (array i8 32))
+              part-text (p/cast (ptr i8) (mut part-name))]
+          (if (runtime/exists? copy)
+              copy
+              (do
+                (snprintf part-text (: 32 u64) c"new-%d" (getpid))
+                (let [part (runtime/join folder part-text)
+                      share (runtime/join part c"share")]
+                  (runtime/remove! part)
+                  (runtime/make-dir! share)
+                  ;; A shell finds terminfo beside Ghostty's own folder.
+                  (let [whole (and (runtime/copy! executable (runtime/join part c"lith-session"))
+                                   (runtime/copy! resources (runtime/join share c"ghostty"))
+                                   (runtime/copy! (runtime/join (msg (ptr i8) resources (sel c"stringByDeletingLastPathComponent") []) c"terminfo")
+                                                  (runtime/join share c"terminfo"))
+                                   ;; Another Lith may have just made the same one.
+                                   (or (move! part copy) (runtime/exists? copy)))]
+                    (runtime/remove! part)
+                    (when whole (prune! folder name))
+                    (if whole copy (nil))))))))))
+
+;;; The service to start terminals with. SESSIONS is the folder of their sockets.
+(defn service [(sessions (ptr i8))] (-> (ptr Service))
+  (let [s (current)]
+    (when (= (p/cast i64 (.executable s)) 0)
+      (let [bundled (msg (ptr i8) (msg (ptr i8) (class c"NSBundle") (sel c"mainBundle") [])
+                         (sel c"pathForAuxiliaryExecutable:") [(ptr i8)] (ns c"lith-session"))
+            resources (runtime/resource c"ghostty")]
+        (if (!= (p/cast i64 bundled) 0)
+            (do (set! (.executable s) (keep bundled)) (set! (.resources s) (keep resources)))
+            (let [built (runtime/development-path c"build/lith-session")
+                  copy (install! built resources (runtime/join sessions c"service"))]
+              (if (!= (p/cast i64 copy) 0)
+                  (do
+                    (set! (.executable s) (keep (runtime/join copy c"lith-session")))
+                    (set! (.resources s) (keep (runtime/join copy c"share/ghostty"))))
+                  (do
+                    (transport/log! c"service not-copied" 0 0 0 0)
+                    (set! (.executable s) (keep built))
+                    (set! (.resources s) (keep resources))))))))
+    s))

@@ -1,0 +1,173 @@
+(module lith.projects)
+(import "lith.native" :use *)
+(import "lith.util" :as u)
+(import "lith.storage" :as store)
+(import "coil.primitive" :as p)
+
+;;; Projects own a folder and a canvas of panes. Each project belongs to exactly one
+;;; workspace, named by the workspace's id in the project's "workspace" key. A
+;;; workspace may hide some of its own projects and remembers the project active when
+;;; it was last left; a workspace may own no projects at all. Panes refer to projects
+;;; by index; projects and workspaces carry stable ids so ownership and in-flight
+;;; extension commands survive reordering and removal.
+
+(defn identifier [] (-> (ptr i8))
+  (msg (ptr i8) (msg (ptr i8) (class c"NSUUID") (sel c"UUID") []) (sel c"UUIDString") []))
+
+(defn project [(name (ptr i8)) (directory (ptr i8)) (space (ptr i8))] (-> (ptr i8))
+  (let [d (store/dictionary)]
+    (store/put! d c"id" (identifier))
+    (store/put! d c"name" name)
+    (store/put! d c"directory" directory)
+    (store/put! d c"workspace" (store/get space c"id"))
+    d))
+
+;;; A new workspace owns no projects.
+(defn workspace [(name (ptr i8))] (-> (ptr i8))
+  (let [d (store/dictionary)]
+    (store/put! d c"id" (identifier))
+    (store/put! d c"name" name)
+    (store/put! d c"hidden" (store/array))
+    d))
+
+(defn owns? [(space (ptr i8)) (project (ptr i8))] (-> bool)
+  (u/equal? (store/get project c"workspace") (store/get space c"id")))
+
+;;; Index of the workspace that owns PROJECT, or -1.
+(defn owner-index [(spaces (ptr i8)) (project (ptr i8))] (-> i64)
+  (let [(mut found) -1]
+    (for [i 0 (store/count spaces)]
+      (when (owns? (store/at spaces i) project) (set! found i)))
+    (load found)))
+
+(defn owned-count [(projects (ptr i8)) (space (ptr i8))] (-> i64)
+  (let [(mut n) 0]
+    (for [i 0 (store/count projects)]
+      (when (owns? space (store/at projects i)) (set! n (+ (load n) 1))))
+    (load n)))
+
+(defn index-of [(projects (ptr i8)) (id (ptr i8))] (-> i64)
+  (let [(mut found) -1]
+    (when (store/kind? id c"NSString")
+      (for [i 0 (store/count projects)]
+        (when (u/equal? (store/get (store/at projects i) c"id") id) (set! found i))))
+    (load found)))
+
+(defn hidden? [(space (ptr i8)) (id (ptr i8))] (-> bool)
+  (!= (msg i8 (store/get space c"hidden") (sel c"containsObject:") [(ptr i8)] id) (: 0 i8)))
+
+;;; Owned by SPACE and not hidden there.
+(defn shown? [(space (ptr i8)) (project (ptr i8))] (-> bool)
+  (and (owns? space project) (not (hidden? space (store/get project c"id")))))
+
+(defn set-hidden! [(space (ptr i8)) (id (ptr i8)) (hide bool)] (-> void)
+  (let [hidden (store/get space c"hidden")]
+    (msg i64 hidden (sel c"removeObject:") [(ptr i8)] id)
+    (when hide (store/add! hidden id) (do))
+    (do)))
+
+;;; Forget a removed project in every workspace.
+(defn forget! [(spaces (ptr i8)) (id (ptr i8))] (-> void)
+  (for [i 0 (store/count spaces)]
+    (let [space (store/at spaces i)]
+      (set-hidden! space id false)
+      (when (u/equal? (store/get space c"active") id)
+        (msg i64 space (sel c"removeObjectForKey:") [(ptr i8)] (ns c"active")) (do)))))
+
+;;; The project a workspace should show on entry: its remembered project when that
+;;; is still shown there, else its first shown project, else -1 (nothing to show).
+(defn entry-project [(projects (ptr i8)) (space (ptr i8))] (-> i64)
+  (let [remembered (index-of projects (store/get space c"active"))
+        (mut found) -1]
+    (for [i 0 (store/count projects)]
+      (when (and (< (load found) 0) (shown? space (store/at projects i)))
+        (set! found i)))
+    (if (and (>= remembered 0) (shown? space (store/at projects remembered)))
+        remembered
+        (load found))))
+
+;;; The project shown in SPACE nearest to INDEX (searching after it first), else -1.
+(defn neighbor [(projects (ptr i8)) (space (ptr i8)) (index i64)] (-> i64)
+  (let [n (store/count projects) (mut found) -1]
+    (for [step 1 n]
+      (let [i (% (+ index step) n)]
+        (when (and (< (load found) 0) (shown? space (store/at projects i)))
+          (set! found i))))
+    (load found)))
+
+;;; Pane project index after the project at REMOVED is deleted; -1 for its own panes.
+(defn removed-index [(index i64) (removed i64)] (-> i64)
+  (cond (= index removed) -1
+        (> index removed) (- index 1)
+        :else index))
+
+;;; Pane project index after the project at FROM is moved to position TO.
+(defn moved-index [(index i64) (from i64) (to i64)] (-> i64)
+  (cond (= index from) to
+        (and (< from to) (> index from) (<= index to)) (- index 1)
+        (and (> from to) (>= index to) (< index from)) (+ index 1)
+        :else index))
+
+(defn default-workspace-name [(spaces (ptr i8))] (-> (ptr i8))
+  (if (= (store/count spaces) 0)
+      (ns c"Main")
+      (indexed-string c"Workspace " (+ (store/count spaces) 1) c"")))
+
+;;; Convert a validated version-1 layout, where each "workspace" was a folder with
+;;; its own canvas, to version 2: those become projects and one workspace shows them.
+(defn migrate! [(saved (ptr i8))] (-> void)
+  (let [projects (store/get saved c"workspaces")
+        panes (store/get saved c"panes")
+        spaces (store/array)
+        initial (store/dictionary)]
+    (store/put! initial c"name" (ns c"Main"))
+    (store/put! initial c"hidden" (store/array))
+    (store/put! saved c"projects" projects)
+    (for [i 0 (store/count projects)]
+      (store/put! (store/at projects i) c"id" (identifier)))
+    (for [i 0 (store/count panes)]
+      (let [d (store/at panes i)]
+        (store/put! d c"project" (store/get d c"workspace"))
+        (msg i64 d (sel c"removeObjectForKey:") [(ptr i8)] (ns c"workspace"))))
+    (store/put! initial c"active"
+                (store/get (store/at projects (p/cast i64 (store/value saved c"selected"))) c"id"))
+    (store/add! spaces initial)
+    (store/put! saved c"workspaces" spaces)
+    (store/put! saved c"workspace" (store/number 0.0))
+    (store/put! saved c"version" (store/number 2.0))
+    (do)))
+
+;;; Convert a validated version-2 layout, where every workspace was a view over all
+;;; projects, to version 3, where each workspace owns its projects. A project goes
+;;; to the first workspace that showed it, or to the first workspace when every
+;;; workspace hid it (it stays hidden there). Each workspace keeps hiding only the
+;;; projects it now owns, and forgets an active project it no longer owns.
+(defn migrate-v2! [(saved (ptr i8))] (-> void)
+  (let [projects (store/get saved c"projects")
+        spaces (store/get saved c"workspaces")]
+    (for [i 0 (store/count spaces)]
+      (store/put! (store/at spaces i) c"id" (identifier)))
+    (for [i 0 (store/count projects)]
+      (let [project (store/at projects i) id (store/get project c"id") (mut owner) -1]
+        (for [j 0 (store/count spaces)]
+          (when (and (< (load owner) 0) (not (hidden? (store/at spaces j) id))) (set! owner j)))
+        (store/put! project c"workspace"
+                    (store/get (store/at spaces (if (< (load owner) 0) 0 (load owner))) c"id"))))
+    (for [j 0 (store/count spaces)]
+      (let [space (store/at spaces j) hidden (store/get space c"hidden") kept (store/array)
+            active (index-of projects (store/get space c"active"))]
+        (for [k 0 (store/count hidden)]
+          (let [at (index-of projects (store/at hidden k))]
+            (when (and (>= at 0) (owns? space (store/at projects at))) (store/add! kept (store/at hidden k)) (do))))
+        (store/put! space c"hidden" kept)
+        (when (and (store/kind? (store/get space c"active") c"NSString")
+                   (or (< active 0) (not (owns? space (store/at projects active)))))
+          (msg i64 space (sel c"removeObjectForKey:") [(ptr i8)] (ns c"active")) (do))))
+    ;; The selected project must belong to the selected workspace.
+    (let [space (store/at spaces (p/cast i64 (store/value saved c"workspace")))
+          selected (p/cast i64 (store/value saved c"selected"))]
+      (when (not (owns? space (store/at projects selected)))
+        (store/put! saved c"selected" (store/number (p/cast f64 (entry-project projects space))))
+        (do)))
+    (store/put! saved c"version" (store/number 3.0))
+    (do)))

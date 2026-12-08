@@ -1,0 +1,77 @@
+(module lith.cli)
+(import "lith.native" :use *)
+(import "lith.util" :as u)
+(import "lith.storage" :as store)
+(import "lith.cli-client" :as client)
+(import "lith.cli-pipe" :as pipe)
+(import "coil.primitive" :as p)
+
+;;; An extension's command may wait for its turn behind others, each up to three seconds.
+(const REPLY-SECONDS 60.0)
+
+(defn main [] (-> i64)
+  (let [pool (new c"NSAutoreleasePool")
+        args
+          (msg (ptr i8)
+               (msg (ptr i8) (class c"NSProcessInfo") (sel c"processInfo") [])
+               (sel c"arguments")
+               [])
+        verb (store/at args 1)
+        request (store/dictionary)]
+    (cond (u/equal? verb (ns c"list")) (store/put! request c"op" verb)
+          (u/equal? verb (ns c"web"))
+            (do
+              (store/put! request c"op" verb)
+              (store/put! request c"url" (u/text (store/at args 2))))
+          (u/equal? verb (ns c"reveal"))
+            (do
+              (store/put! request c"op" verb)
+              (store/put! request c"id" (u/text (store/at args 2))))
+          (and (u/equal? verb (ns c"install")) (= (store/count args) 3))
+            (let [url (msg (ptr i8) (class c"NSURL") (sel c"fileURLWithPath:")
+                           [(ptr i8)] (store/at args 2))]
+              (store/put! request c"op" verb)
+              (store/put! request c"directory" (msg (ptr i8) url (sel c"path") [])))
+          (u/equal? verb (ns c"invoke"))
+            (do
+              (store/put! request c"op" verb)
+              (store/put! request c"extension" (u/text (store/at args 2)))
+              (store/put! request c"command" (u/text (store/at args 3)))
+              (when (> (store/count args) 4)
+                (store/put! request c"argument" (u/text (store/at args 4)))
+                0))
+          (and (u/equal? verb (ns c"ask")) (>= (store/count args) 3))
+            (let [words (msg (ptr i8) (class c"NSMutableArray") (sel c"arrayWithArray:") [(ptr i8)] args)
+                  named (and (u/equal? (store/at args 2) (ns c"--agent")) (> (store/count args) 4))]
+              (store/put! request c"op" verb)
+              (when named (store/put! request c"agent" (store/at args 3)) (do))
+              (msg i64 words (sel c"removeObjectsInRange:") [Range]
+                   (Range :location (: 0 u64) :length (if named (: 4 u64) (: 2 u64))))
+              (store/put! request c"prompt" (msg (ptr i8) words (sel c"componentsJoinedByString:") [(ptr i8)] (ns c" "))))
+          (u/equal? verb (ns c"terminal"))
+            (do
+              (store/put! request c"op" (ns c"action"))
+              (store/put! request c"tag" (store/number 1.0)))
+          (u/equal? verb (ns c"overview"))
+            (do
+              (store/put! request c"op" (ns c"action"))
+              (store/put! request c"tag" (store/number 4.0)))
+          :else (do))
+    (cond (u/equal? verb (ns c"pipe")) (pipe/run! args)
+          (= (p/cast i64 (store/get request c"op")) 0)
+        (do
+          (printf c"Usage: lith list | terminal | web URL | reveal ID | overview | install DIRECTORY | invoke EXTENSION COMMAND [TEXT] | ask [--agent ID] WHAT TO DO | pipe EXTENSION [ARGUMENTS...]\n")
+          2)
+          :else
+        (let [fd (client/connect)]
+          (if (< fd 0)
+              (do
+                (printf c"Lith is not running or its control socket is unavailable.\n")
+                1)
+              (let [text (client/exchange! fd request (if (u/equal? verb (ns c"invoke")) REPLY-SECONDS 5.0))
+                    success (store/flag? (u/parse text) c"ok")]
+                (if (= (p/cast i64 text) 0)
+                    (printf c"Lith did not return a complete response.\n")
+                    (printf c"%s" (utf8 text)))
+                (release pool)
+                (if success 0 1)))))))

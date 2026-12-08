@@ -1,0 +1,39 @@
+{
+  "id": "Native Dark",
+  "appearance": "dark",
+  "fontSize": 13,
+  "colors": {
+    "canvas": "#202124",
+    "sidebar": "#292A2D",
+    "surface": "#27282B",
+    "text": "#ECECEE",
+    "muted": "#A0A1A6",
+    "accent": "#78AAFF",
+    "border": "#45464A",
+    "terminalBackground": "#11171b",
+    "terminalForeground": "#dce5e7",
+    "terminalCursor": "#83bdb3",
+    "terminalSelection": "#34514f",
+    "toolbar": "#2B2C30",
+    "paneHeader": "#303135",
+    "selection": "#414B60"
+  },
+  "terminalPalette": [
+    "#1b2329",
+    "#e06c75",
+    "#98c379",
+    "#e5c07b",
+    "#61afef",
+    "#c678dd",
+    "#56b6c2",
+    "#dce5e7",
+    "#59646e",
+    "#f08a91",
+    "#b4d88c",
+    "#f0d396",
+    "#83c3f7",
+    "#dba0ec",
+    "#80ccd3",
+    "#ffffff"
+  ]
+}
